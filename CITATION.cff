@@ -19,8 +19,8 @@ authors:
     given-names: Jamie
   - family-names: Lieberwirth
     given-names: Johann
-version: 0.3.0
-date-released: 2026-11-16
+version: 0.4.0
+date-released: 2026-12-19
 repository-code: "https://github.com/eth-medical-ai-lab/GTAgentClinic"
 license:
   - Apache-2.0

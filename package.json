@@ -1,6 +1,6 @@
 {
   "name": "agentclinic-hospital",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "license": "Apache-2.0 AND CC-BY-4.0",
   "description": "GTAgentClinic — a 3D embodied hospital environment where AI agents and humans reason, triage and treat LLM-powered patients.",

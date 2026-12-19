@@ -7,7 +7,7 @@
 
 <!-- badges:start (npm run badges) -->
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="version 0.3.0" src="https://img.shields.io/badge/version-0.3.0-d94a38?style=flat-square&labelColor=24292f"></a>
+  <a href="CHANGELOG.md"><img alt="version 0.4.0" src="https://img.shields.io/badge/version-0.4.0-d94a38?style=flat-square&labelColor=24292f"></a>
   <a href="#licence"><img alt="license Apache-2.0 · CC BY 4.0" src="https://img.shields.io/badge/license-Apache--2.0%20%C2%B7%20CC%20BY%204.0-57606a?style=flat-square&labelColor=24292f"></a>
   <a href="docs/SETUP.md"><img alt="runs natively on macOS, Linux and Windows with Node.js 22.12 or newer" src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows%20(native%2C%20Node%2022.12%2B)-57606a?style=flat-square&labelColor=24292f"></a>
   <a href="docs/cases/README.md"><img alt="111 playable cases, 51 in the library" src="https://img.shields.io/badge/cases-111%20playable%20%C2%B7%2051%20in%20library-d94a38?style=flat-square&labelColor=24292f"></a>
@@ -48,7 +48,6 @@ git clone https://github.com/eth-medical-ai-lab/GTAgentClinic.git && cd GTAgentC
 ```
 
 - **What happens:** `npm start` installs the pinned dependencies (about 200 MB, a few minutes the first time), builds the 3D client and opens the hospital at `http://127.0.0.1:5317`. Press <kbd>Ctrl</kbd>+<kbd>C</kbd> in the terminal to close it.
-- **Signing in:** git may ask you to sign in to GitHub. With an SSH key, clone `git@github.com:eth-medical-ai-lab/GTAgentClinic.git` instead.
 - **Windows,** first-time terminal users, and every step in detail: [docs/SETUP.md](docs/SETUP.md).
 - **Installing safely:** the game runs on your computer like any Node.js project. Install it from this repository and keep it current with `git pull`. [More on installing safely](docs/SETUP.md#installing-safely).
 
@@ -187,7 +186,7 @@ If you use GTAgentClinic or its cases in your work, please cite it. The referenc
   author = {Moor, Michael and Indrakanti, Ashraya and Kassraie, Arghavan and Balfour, Jamie and Lieberwirth, Johann},
   title = {{GTAgentClinic}: a 3D embodied hospital environment for AI and human agents},
   year = {2026},
-  version = {0.3.0},
+  version = {0.4.0},
   url = {https://github.com/eth-medical-ai-lab/GTAgentClinic}
 }
 ```

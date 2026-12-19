@@ -131,7 +131,7 @@ async function getBackend(): Promise<Backend> {
   return backend;
 }
 
-const server = new McpServer({ name: 'agentclinic', version: '0.3.0' });
+const server = new McpServer({ name: 'agentclinic', version: '0.4.0' });
 const text = (t: string) => ({ content: [{ type: 'text' as const, text: t }] });
 const withObs = (r: { text: string; observation: string; ended: boolean }, full = false) =>
   text(`${r.text}\n\n${full ? r.observation : r.observation.split('\n\n').filter((b) => !b.startsWith('Staff elsewhere')).join('\n\n')}${r.ended ? '\n\nTHE SHIFT HAS ENDED — call end_shift for the debrief.' : ''}`);
