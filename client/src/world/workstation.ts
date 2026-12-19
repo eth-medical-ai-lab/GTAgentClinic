@@ -547,6 +547,11 @@ export class Workstations implements WorkstationUi {
     return this.devices.get(propId)?.plan.inspect ?? null;
   }
 
+  /** a desk chair that rolls, by its prop's id (amenities.ts: you can sit in it without the computer) */
+  chair(id: string): DeskChair | undefined {
+    return this.deskChairs.get(id);
+  }
+
   // ───────────────────────────── API for the UI (WorkstationUi) ─────────────────────────────
 
   phase(): WorkstationPhase {

@@ -413,14 +413,22 @@ function seam(g: THREE.Object3D, x: number, z0: number, y0: number, z1: number, 
   add(g, G.box(0.004, w, len), mat, x, (y0 + y1) / 2, (z0 + z1) / 2, Math.atan2(y1 - y0, z1 - z0) * -1, 0, 0);
 }
 
-function ambulanceCab(g: THREE.Group, white: THREE.Material) {
+/** the driver's door hinge (body frame: its front edge, on the outer skin); the door swings open round it */
+export const AMB_DOOR_HINGE = { x: AMB.cab.hw, z: 2.6 };
+
+/**
+ * The cab. `door` takes the driver's door (+x side): skin, glass, mirror, handle, door card; the caller
+ * hangs it on its hinge so it can swing open.
+ */
+function ambulanceCab(g: THREE.Group, white: THREE.Material, door: THREE.Group) {
   const { hw, back, belt } = AMB.cab;
   const dark = VM.gloss();
   const trim = VM.trim();
   const chrome = VM.chrome();
-  // lower body: rocker, front wheel arch, grille face, hood, cowl, beltline (solid extrusion)
+  const on = (s: number) => (s > 0 ? door : g);
+  // lower body ahead of the doors: front wheel arch, grille face, hood, cowl (solid extrusion; its rear
+  // face is the door's front shut line and the firewall behind the dash)
   const lower: [number, number][] = [
-    [back, 0.6],
     ...archPts(AMB.axleF, 0.37, 0.5, 0.6),
     [3.6, 0.6],
     [3.65, 0.63],
@@ -431,12 +439,19 @@ function ambulanceCab(g: THREE.Group, white: THREE.Material) {
     [2.78, 1.255],
     [2.72, 1.28],
     [2.62, belt],
-    [back, belt],
+    [2.6, belt],
+    [2.48, 0.7],
   ];
   add(g, profileGeo(lower, hw * 2, 0.06, 10), white);
+  // below the beltline the cab is hollow: two door-thick side skins, the driver's door cut out of its side
+  const skin = (pts: [number, number][], s: number, to: THREE.Object3D) => add(to, profileGeo(pts, 0.05, 0.012), white, s * (hw - 0.025), 0, 0);
+  skin([[back, 0.6], [2.456, 0.6], [2.48, 0.7], [2.6, belt], [back, belt]], -1, g);
+  skin([[back, 0.6], [1.325, 0.6], [1.325, belt], [back, belt]], 1, g);
+  skin([[1.325, 0.6], [2.456, 0.6], [2.48, 0.7], [1.325, 0.7]], 1, g);
+  skin([[1.325, 0.7], [2.48, 0.7], [2.6, belt], [1.325, belt]], 1, door);
   // greenhouse: roof cap, cab back wall (B-pillars), A-pillars, glass
   add(g, profileGeo([[2.06, 1.955], [1.99, 2.02], [1.88, 2.055], [1.3, 2.08], [1.22, 2.07], [back, 2.03], [back, 1.94], [2.0, 1.92]], hw * 2, 0.05, 6), white);
-  add(g, G.rbox(hw * 2, 0.66, 0.16, 0.04), white, 0, belt + 0.33, back + 0.08);
+  add(g, G.rbox(hw * 2, belt + 0.66 - 0.6, 0.16, 0.04), white, 0, (0.6 + belt + 0.66) / 2, back + 0.08);
   const ws = { z0: 2.72, y0: 1.28, z1: 2.04, y1: 1.965 };
   const slope = Math.atan2(ws.y1 - ws.y0, ws.z0 - ws.z1); // tilt from vertical
   const wsLen = Math.hypot(ws.z0 - ws.z1, ws.y1 - ws.y0);
@@ -470,13 +485,20 @@ function ambulanceCab(g: THREE.Group, white: THREE.Material) {
     const ry = s > 0 ? Math.PI / 2 : -Math.PI / 2;
     // (the surround lies over the door livery at +0.002 and the A-pillar's side at +0.005: it
     // keeps 3 mm off both, and the glass 3 mm off it)
-    add(g, winGeo(s > 0 ? -1 : 1, true), dark, s * (hw + 0.008), 0, 0, 0, ry, 0);
-    add(g, winGeo(s > 0 ? -1 : 1, false), autoGlass('#1d282f', 0.36), s * (hw + 0.011), 0, 0, 0, ry, 0);
+    const d = on(s);
+    add(d, winGeo(s > 0 ? -1 : 1, true), dark, s * (hw + 0.008), 0, 0, 0, ry, 0);
+    add(d, winGeo(s > 0 ? -1 : 1, false), autoGlass('#1d282f', 0.36), s * (hw + 0.011), 0, 0, 0, ry, 0);
     // door seams, handle, mirror (west-coast style on two arms), step
-    seam(g, s * (hw + 0.003), 1.32, 0.7, 1.32, belt, dark);
-    seam(g, s * (hw + 0.003), 2.48, 0.7, 2.6, belt, dark);
-    seam(g, s * (hw + 0.003), 1.32, 0.7, 2.48, 0.7, dark);
-    add(g, G.rbox(0.03, 0.04, 0.15, 0.012), chrome, s * (hw + 0.012), 1.21, 1.5);
+    seam(d, s * (hw + 0.003), 1.32, 0.7, 1.32, belt, dark);
+    seam(d, s * (hw + 0.003), 2.48, 0.7, 2.6, belt, dark);
+    seam(d, s * (hw + 0.003), 1.32, 0.7, 2.48, 0.7, dark);
+    // (the handle is a bar standing off the skin on two posts, over a dark recess: fingers go behind it)
+    add(d, G.rbox(0.006, 0.075, 0.2, 0.002), dark, s * (hw + 0.003), AMB_HANDLE.y, AMB_HANDLE.z);
+    add(d, G.rbox(0.016, 0.026, 0.17, 0.007), chrome, s * AMB_HANDLE.x, AMB_HANDLE.y, AMB_HANDLE.z);
+    for (const dz of [-0.072, 0.072]) add(d, G.rbox(0.04, 0.022, 0.018, 0.005), chrome, s * (hw + 0.02), AMB_HANDLE.y, AMB_HANDLE.z + dz);
+    // inside: the door card and its armrest
+    add(d, G.rbox(0.025, belt - 0.72, 1.08, 0.01), solid('#45494d', 0.8), s * (hw - 0.0625), (0.72 + belt) / 2, 1.9);
+    add(d, G.rbox(0.08, 0.06, 0.58, 0.02), solid('#2f3337', 0.85), s * (hw - 0.11), 1.1, 1.87);
     // west-coast mirror: a tall head out past the module's side (the driver sees down the box), on
     // two stainless arms from the door's front edge; flat glass over a convex spotter, all facing
     // back and turned a little toward the driver
@@ -487,30 +509,125 @@ function ambulanceCab(g: THREE.Group, white: THREE.Material) {
     const head = new THREE.Group();
     head.position.set(mx, my, mz);
     head.rotation.y = yaw;
-    g.add(head);
+    d.add(head);
     add(head, G.rbox(0.22, 0.47, 0.075, 0.025), dark, 0, 0, 0);
     add(head, G.plane(0.185, 0.27), solid('#9aa3a8', 0.02, 1, { envI: 1.4 }), 0, 0.085, -0.041, 0, Math.PI, 0);
     add(head, G.plane(0.185, 0.125), solid('#7d878d', 0.04, 1, { envI: 1.4 }), 0, -0.145, -0.041, 0, Math.PI, 0);
     const inner = Math.abs(mx) - 0.11 * Math.cos(yaw);
     const len = inner - (hw - 0.01);
     for (const y of [my + 0.17, my - 0.17]) {
-      add(g, G.cyl(0.012, 0.012, len, 8), VM.stainless(), s * (hw - 0.01 + len / 2), y, mz + 0.01, 0, 0, Math.PI / 2);
-      add(g, G.rbox(0.03, 0.06, 0.07, 0.01), VM.stainless(), s * (hw + 0.008), y, mz + 0.01);
+      add(d, G.cyl(0.012, 0.012, len, 8), VM.stainless(), s * (hw - 0.01 + len / 2), y, mz + 0.01, 0, 0, Math.PI / 2);
+      add(d, G.rbox(0.03, 0.06, 0.07, 0.01), VM.stainless(), s * (hw + 0.008), y, mz + 0.01);
     }
-    add(g, G.rbox(0.24, 0.035, 0.62, 0.012), trim, s * (hw - 0.04), 0.43, 1.92);
+    // the running board: deep enough to stand on
+    add(g, G.rbox(0.34, 0.035, 0.78, 0.012), trim, s * (hw + 0.01), AMB_STEP.y - 0.0175, 1.88);
   }
-  // cab interior seen through the glass: dash, wheel (driver side +x), seats, back wall
-  const inner = solid('#2a2d30', 0.75);
-  add(g, G.rbox(hw * 2 - 0.1, 0.2, 0.42, 0.06), inner, 0, belt + 0.03, 2.52);
-  add(g, G.torus(0.19, 0.018, 8, 28), trim, 0.46, belt + 0.2, 2.2, 0.52, 0, 0);
-  add(g, G.cyl(0.03, 0.03, 0.28, 8), trim, 0.46, belt + 0.11, 2.36, 0.52, 0, 0);
-  for (const x of [-0.5, 0.46]) {
-    add(g, G.rbox(0.52, 0.62, 0.14, 0.05), solid('#3a3f44', 0.9), x, belt + 0.12, 1.5, -0.12, 0, 0);
-    add(g, G.rbox(0.3, 0.2, 0.1, 0.04), solid('#3a3f44', 0.9), x, belt + 0.55, 1.45, -0.12, 0, 0);
-  }
-  add(g, G.plane(hw * 2 - 0.08, 0.64), solid('#1d2023', 0.9), 0, belt + 0.33, back + 0.164);
+  cabInterior(g);
   // rubber boot between cab and module
   add(g, G.box(1.7, 1.42, 0.06), dark, 0, belt + 0.03, back - 0.015);
+}
+
+/** the driver's door handle (its bar's middle, door shut), the running board's and the cab floor's tops, the seat cushion's top (body frame) */
+export const AMB_HANDLE = { x: AMB.cab.hw + 0.04, y: 1.21, z: 1.5 };
+export const AMB_STEP = { y: 0.4475 };
+export const AMB_FLOOR = { y: 0.65 };
+export const AMB_SEAT = { x: 0.46, y: 0.94 };
+/** the steering wheel's hub (body frame) and tilt from vertical: the column runs from it into the dash; its rim */
+export const AMB_WHEEL = { x: 0.46, y: 1.34, z: 2.02, tilt: 0.6, r: 0.19 };
+
+/**
+ * What you see from the driver's seat: floor, seats on their pedestals, the engine cover between them,
+ * a dash that runs down to the floor, the column into it, headliner and sun visors. The wheel itself
+ * turns, so it is built apart (steeringWheel).
+ */
+function cabInterior(g: THREE.Group) {
+  const { hw, back, belt } = AMB.cab;
+  const plastic = solid('#2b2f33', 0.75);
+  const fabric = solid('#3a3f44', 0.95);
+  const front = back + 0.16;
+  // floor mat, and the back wall's inside from the floor up
+  add(g, G.box(hw * 2 - 0.1, 0.02, 2.46 - front), VM.rubber(), 0, 0.64, (front + 2.46) / 2);
+  add(g, G.plane(hw * 2 - 0.1, 1.3), solid('#1d2023', 0.9), 0, 1.3, front + 0.004);
+  // seats: pedestal, cushion, reclined back, headrest
+  for (const x of [-0.48, AMB_WHEEL.x]) {
+    add(g, G.rbox(0.36, 0.18, 0.4, 0.03), plastic, x, 0.74, 1.8);
+    add(g, G.rbox(0.5, 0.12, 0.52, 0.05), fabric, x, AMB_SEAT.y - 0.06, 1.8, -0.06, 0, 0);
+    add(g, G.rbox(0.5, 0.66, 0.13, 0.06), fabric, x, 1.27, 1.53, -0.2, 0, 0);
+    add(g, G.rbox(0.28, 0.2, 0.11, 0.04), fabric, x, 1.68, 1.45, -0.2, 0, 0);
+  }
+  // the engine cover between the seats, a console with cup holders on it
+  add(g, G.rbox(0.4, 0.38, 0.8, 0.12), plastic, 0, 0.83, 2.05);
+  add(g, G.rbox(0.28, 0.08, 0.36, 0.03), solid('#1f2225', 0.8), 0, 1.04, 1.85);
+  for (const z of [1.76, 1.94]) add(g, G.cyl(0.038, 0.038, 0.012, 16), solid('#0e0f10', 0.9), 0, 1.081, z);
+  // dash: under the windshield, a lip over the gauges, knee panel, toe board down to the floor
+  const dash: [number, number][] = [[2.46, 0.66], [2.7, 0.66], [2.7, 1.29], [2.45, 1.4], [2.3, 1.43], [2.24, 1.4], [2.22, 1.3], [2.26, 1.08], [2.42, 0.9]];
+  add(g, profileGeo(dash, 1.84, 0.03), plastic);
+  // gauge hood and cluster in front of the wheel, a radio and vents in the face
+  add(g, G.rbox(0.46, 0.06, 0.15, 0.03), plastic, AMB_WHEEL.x, 1.45, 2.27);
+  add(g, G.plane(0.4, 0.12), gaugeMat(), AMB_WHEEL.x, 1.355, 2.226, 0.2, Math.PI, 0);
+  add(g, G.rbox(0.24, 0.13, 0.02, 0.01), solid('#141618', 0.6), 0.02, 1.24, 2.235, 0.25, 0, 0);
+  add(g, G.plane(0.12, 0.03), solid('#0b0c0d', 0.4, 0, { emissive: '#5fb7ff', ei: 0.7 }), 0.02, 1.27, 2.223, 0.25, Math.PI, 0);
+  for (const x of [-0.78, -0.25, 0.22, 0.78]) add(g, G.rbox(0.16, 0.06, 0.02, 0.012), solid('#121315', 0.7), x, 1.36, 2.232, 0.2, 0, 0);
+  // the column: from the wheel's hub forward and down into the dash, a shroud where it meets it, two stalks
+  const col = new THREE.Group();
+  col.position.set(AMB_WHEEL.x, AMB_WHEEL.y, AMB_WHEEL.z);
+  col.rotation.x = AMB_WHEEL.tilt;
+  g.add(col);
+  add(col, G.cyl(0.028, 0.028, 0.3, 12), plastic, 0, 0, 0.2, Math.PI / 2, 0, 0);
+  add(col, G.cyl(0.05, 0.06, 0.2, 14), plastic, 0, 0, 0.26, Math.PI / 2, 0, 0);
+  for (const sx of [-1, 1]) add(col, G.cyl(0.007, 0.007, 0.16, 6), plastic, sx * 0.1, 0.02, 0.18, 0, 0, Math.PI / 2 - sx * 0.25);
+  // headliner and sun visors
+  add(g, G.box(hw * 2 - 0.12, 0.01, 2.05 - front), solid('#8b8e91', 0.95), 0, 1.9, (front + 2.05) / 2);
+  for (const x of [-0.47, 0.47]) add(g, G.rbox(0.58, 0.022, 0.19, 0.01), solid('#9a9da0', 0.95), x, 1.88, 1.96, 0.12, 0, 0);
+}
+
+/** the steering wheel (rim, three spokes, horn pad) in its own plane, x right-left, its axis +z into the dash */
+function steeringWheel(): THREE.Group {
+  const src = new THREE.Group();
+  const grip = solid('#1a1c1e', 0.6);
+  add(src, G.torus(AMB_WHEEL.r, 0.018, 10, 40), grip, 0, 0, 0);
+  for (const a of [0, Math.PI, -Math.PI / 2]) add(src, G.box(0.13, 0.035, 0.016), grip, Math.cos(a) * 0.12, Math.sin(a) * 0.12, 0.02, 0, 0, a);
+  add(src, G.cyl(0.06, 0.06, 0.05, 18), grip, 0, 0, 0.04, Math.PI / 2, 0, 0);
+  add(src, G.rbox(0.13, 0.1, 0.03, 0.012), solid('#25282b', 0.7), 0, 0, 0.012);
+  const wheelG = mergeByMaterial(src, { castShadow: false });
+  wheelG.name = 'amb:wheel';
+  wheelG.position.set(AMB_WHEEL.x, AMB_WHEEL.y, AMB_WHEEL.z);
+  wheelG.rotation.x = AMB_WHEEL.tilt;
+  return wheelG;
+}
+
+/** speedometer and tachometer, white needles and ticks on black, lit (night driving) */
+function gaugeMat(): THREE.MeshStandardMaterial {
+  return cached('ambgauges', () => {
+    const { canvas, ctx } = makeCanvas(512, 160);
+    ctx.fillStyle = '#08090a';
+    ctx.fillRect(0, 0, 512, 160);
+    for (const [cx, n, val] of [[150, 12, 0.08], [362, 8, 0.12]] as const) {
+      ctx.strokeStyle = '#3a3d40';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.arc(cx, 82, 68, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = '#e8f1ff';
+      for (let i = 0; i <= n; i++) {
+        const a = Math.PI * 0.75 + (i / n) * Math.PI * 1.5;
+        ctx.lineWidth = i % 2 ? 2 : 4;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(a) * 58, 82 + Math.sin(a) * 58);
+        ctx.lineTo(cx + Math.cos(a) * (i % 2 ? 50 : 44), 82 + Math.sin(a) * (i % 2 ? 50 : 44));
+        ctx.stroke();
+      }
+      const a = Math.PI * 0.75 + val * Math.PI * 1.5;
+      ctx.strokeStyle = '#ff5a3c';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(cx, 82);
+      ctx.lineTo(cx + Math.cos(a) * 52, 82 + Math.sin(a) * 52);
+      ctx.stroke();
+    }
+    const map = canvasTexture(canvas);
+    return outdoor(new THREE.MeshStandardMaterial({ map, emissiveMap: map, emissive: '#ffffff', emissiveIntensity: 0.55, roughness: 0.4 }), 0.6);
+  });
 }
 
 /** LED warning-module face: a dark housing with two rows of reflector cups (map + emissive map) */
@@ -550,12 +667,26 @@ function warnMat(kind: 'red' | 'white' | 'amber'): THREE.MeshStandardMaterial {
   });
 }
 
+/** the flat part of the patient module's faces (body frame, m): inside its rounded edges */
+export const AMB_PANEL = { x: AMB.box.hw - AMB.box.r, y0: AMB.box.y0 + AMB.box.r, y1: AMB.box.y1 - AMB.box.r, z0: AMB.box.z0 + AMB.box.r, z1: AMB.box.z1 - AMB.box.r };
+
+/** where a warning light sits on the ambulance, and the way it faces (body frame; warnGlow.ts) */
+export interface WarnSpot {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  color: 'red' | 'white';
+}
+
 /** a light module on a face: black bezel + lens; normal along +z unless ry turns it */
 function lightModule(g: THREE.Object3D, mat: THREE.Material, w: number, h: number, x: number, y: number, z: number, ry = 0) {
   const bz = Math.cos(ry);
   const bx = Math.sin(ry);
   add(g, G.rbox(w + 0.03, h + 0.03, 0.03, 0.01), VM.gloss(), x - bx * 0.0, y, z - bz * 0.0, 0, ry, 0);
   add(g, G.rbox(w, h, 0.02, 0.008), mat, x + bx * 0.012, y, z + bz * 0.012, 0, ry, 0);
+  const color = mat === warnMat('red') ? 'red' : mat === warnMat('white') ? 'white' : null;
+  if (color) ((g.userData.warnSpots ??= []) as WarnSpot[]).push({ x, y, z, yaw: ry, color });
 }
 
 function plateMaterial(textLine: string): THREE.MeshStandardMaterial {
@@ -738,9 +869,10 @@ function ambulanceBox(g: THREE.Group, white: THREE.Material, warn: { red: THREE.
  */
 export function buildAmbulance(out: { group: THREE.Group; lightBar: THREE.Mesh[] }) {
   const src = new THREE.Group();
+  const doorSrc = new THREE.Group();
   const white = carPaint('#f3f3ef');
   const warn = { red: warnMat('red'), white: warnMat('white'), amber: warnMat('amber') };
-  ambulanceCab(src, white);
+  ambulanceCab(src, white, doorSrc);
   ambulanceFront(src, warn);
   ambulanceBox(src, white, warn);
   ambulanceInterior(src);
@@ -748,7 +880,7 @@ export function buildAmbulance(out: { group: THREE.Group; lightBar: THREE.Mesh[]
   const door = { z0: 1.33, z1: 2.47, y0: 0.71, y1: AMB.cab.belt - 0.01 };
   for (const s of [-1, 1]) {
     const mat = cabDoorLivery(s > 0, door.z1 - door.z0, door.y1 - door.y0, door.y0);
-    add(src, G.plane(door.z1 - door.z0, door.y1 - door.y0), mat, s * (AMB.cab.hw + 0.002), (door.y0 + door.y1) / 2, (door.z0 + door.z1) / 2, 0, s * Math.PI / 2, 0);
+    add(s > 0 ? doorSrc : src, G.plane(door.z1 - door.z0, door.y1 - door.y0), mat, s * (AMB.cab.hw + 0.002), (door.y0 + door.y1) / 2, (door.z0 + door.z1) / 2, 0, s * Math.PI / 2, 0);
   }
   // chassis: frame rails, axles + differential, leaf springs, exhaust, mud flaps, under-cab fill
   const under = VM.underbody();
@@ -775,6 +907,15 @@ export function buildAmbulance(out: { group: THREE.Group; lightBar: THREE.Mesh[]
   const warnSet = new Set<THREE.Material>([warn.red, warn.white, warn.amber]);
   for (const m of merged.children as THREE.Mesh[]) if (warnSet.has(m.material as THREE.Material)) out.lightBar.push(m);
   merged.userData.xpart = 'amb';
+  out.group.userData.warnSpots = src.userData.warnSpots;
+  // the driver's door on its hinge (joyride.ts swings it), and the wheel that turns as you steer
+  const hinge = new THREE.Group();
+  hinge.name = 'amb:door';
+  hinge.position.set(AMB_DOOR_HINGE.x, 0, AMB_DOOR_HINGE.z);
+  const doorMesh = mergeByMaterial(doorSrc);
+  doorMesh.position.set(-AMB_DOOR_HINGE.x, 0, -AMB_DOOR_HINGE.z);
+  hinge.add(doorMesh);
+  merged.add(hinge, steeringWheel());
   out.group.add(merged);
 }
 

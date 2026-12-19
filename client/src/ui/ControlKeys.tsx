@@ -15,6 +15,7 @@ const KEYS: [keys: string[], what: string][] = [
   [['Tab'], 'tablet, and the mouse for buttons (e.g. camera)'],
   [['V'], 'camera: eyes, shoulder, top'],
   [['M'], 'take your mask off'],
+  [['Q'], 'lights and siren, driving the ambulance'],
   [[PTT_KEY_LABEL], 'hold to speak'],
   [['P'], 'pause'],
   [['H'], 'help'],

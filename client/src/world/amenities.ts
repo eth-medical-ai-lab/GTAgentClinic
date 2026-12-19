@@ -11,14 +11,18 @@ import type { SavedAmenities } from '../../../shared/saveGame';
  *                to hand that the hand didn't fetch (cupStacks.ts holds the stacks and the rack). The
  *                cafeteria's coffee is $2.25, owed from the moment it pours until you pay at the till
  *                (payment.ts); the workroom's is free
- *   café chairs  [E] on a free chair sits you at the table; what you hold goes on the table, and you
- *                sip your drink every 10–40 s (lift, sip, set down). The level drops with every sip
- *                until it's empty (8–12 sips), and the steam fades as it cools. [E] or WASD stands you
- *                up, and your cup comes along
+ *   café chairs  the cafeteria's and Floor 2's staff lounge's. [E] on a free chair sits you at the
+ *                table; what you hold goes on the table, and you sip your drink every 10–40 s (lift,
+ *                sip, set down). The level drops with every sip until it's empty (8–12 sips), and the
+ *                steam fades as it cools. [E] or WASD stands you up, and your cup comes along
  *   sofas        the staff workroom's and Floor 2's (the lounge, the patient rooms): [E] walks you to
  *                the nearest free seat, you turn and sit back into it. What you hold stays in your
  *                hands; a drink is sipped from the hand every 10–40 s. [E] or WASD: you rise over your
  *                feet and step clear of the sofa
+ *   chairs       every other chair on both floors (the waiting room's, lobbies', visitors' chairs, desk
+ *                chairs, the CT console's): as a sofa, with one place. You step up in front of it (a
+ *                desk chair: beside it), turn and sit back into it, facing the way it faces (a desk
+ *                chair: the desk)
  *   bins         [E] throws away the cup or can in your hand
  *   vending      the waiting room's machine: [E] picks a drink and you tap your phone on its card
  *                reader (payment.ts); then the can drops into the flap and you take it. [F]: what it is
@@ -44,11 +48,15 @@ import { SURF_MAX, levelFor, surfaceOutline, writeSurface } from './drinkLevel';
 import { finePath } from './finePath';
 import { blend, FINGERS, fromAbove, fromSide, GRIP, Hands, palmQuat, ramp, restPose, wristFor, type Frame, type HandPose } from './handPoses';
 import { handQuat, type HandSide, type PlayerHands } from './hands';
+import { CONSOLE_SEAT } from './imaging';
 import type { InteractTarget } from './index';
 import type { ItemSystem } from './itemSystem';
 import type { ItemInstance } from './items';
 import { G, canvasTexture, emitter, glass, lambert, makeCanvas, own, trackGeo } from './materials';
 import { COFFEE_PRICE, Payment, type NpcErrands } from './payment';
+import { isDeskChair } from './props';
+import { vinylLift } from './upperFloor';
+import type { DeskChair } from './workstationChairs';
 
 export interface AmenityDeps {
   scene: THREE.Scene;
@@ -63,10 +71,12 @@ export interface AmenityDeps {
   /** someone (an NPC) is within r metres of (x, z) on that storey (0 = ground), or on the way to sit there */
   occupied(x: number, z: number, r: number, level?: number): boolean;
   /**
-   * the player's colliders (the world's own array): a sofa you sit in stops being solid until you
-   * stand up clear of it, and getting up checks there's room to stand
+   * the player's colliders (the world's own array): a sofa or a chair you sit in stops being solid
+   * until you stand up clear of it, and getting up checks there's room to stand
    */
   colliders?: THREE.Box3[];
+  /** a desk chair that rolls (workstationChairs.ts), by its prop's id: where it is now, and its own collider */
+  deskChair?(id: string): DeskChair | undefined;
   /** a walk from where you stand to (x, z) on your storey's nav grid (null: no way there) */
   path?(x: number, z: number): THREE.Vector2[] | null;
   /** payment.ts: the world's overlay (what you owe), NPCs for the cashier's errand, a line said by an NPC */
@@ -99,8 +109,11 @@ function hash01(s: string): number {
   return (h >>> 0) / 4294967296;
 }
 
+/** where a thing stands and the way its front faces (a prop, or a desk chair where it has rolled to) */
+type Frame3 = { x: number; z: number; rot?: number };
+
 /** a prop's local point (x along its width, y up, z toward its front) in world space */
-function onProp(p: PropDef, lx: number, y: number, lz: number, out = new THREE.Vector3()): THREE.Vector3 {
+function onProp(p: Frame3, lx: number, y: number, lz: number, out = new THREE.Vector3()): THREE.Vector3 {
   const r = p.rot ?? 0;
   const c = Math.cos(r);
   const s = Math.sin(r);
@@ -114,6 +127,16 @@ function propBox(p: PropDef, cx: number, cz: number, w: number, d: number, y0: n
   const hx = (quarter ? d : w) / 2;
   const hz = (quarter ? w : d) / 2;
   return new THREE.Box3(new THREE.Vector3(c.x - hx, y0, c.z - hz), new THREE.Vector3(c.x + hx, y1, c.z + hz));
+}
+
+/** world AABB round a box in a thing's frame turned any way (a bay's visitor chair stands at an angle) */
+function frameBox(p: Frame3, x0: number, z0: number, x1: number, z1: number, y0: number, y1: number, out = new THREE.Box3()): THREE.Box3 {
+  out.makeEmpty();
+  const v = new THREE.Vector3();
+  for (const lx of [x0, x1]) for (const lz of [z0, z1]) out.expandByPoint(onProp(p, lx, y0, lz, v));
+  out.min.y = y0;
+  out.max.y = y1;
+  return out;
 }
 
 // ───────────────────────────── drinks ─────────────────────────────
@@ -396,14 +419,19 @@ interface Machine {
   facing: number;
 }
 
+/** a café chair at its table */
 interface Chair {
   id: string;
   x: number;
   z: number;
   rot: number;
+  /** the storey (0 = ground), its floor height, and how far the chair stands over that floor (Floor 2's vinyl) */
+  level: number;
+  y: number;
+  lift: number;
   /** toward the table centre (unit, horizontal) */
   dir: THREE.Vector3;
-  /** the table top's height */
+  /** the table top's height (world) */
   top: number;
   /** the table edge's distance from the chair centre */
   edge: number;
@@ -436,28 +464,95 @@ const SOFA = {
 };
 /** the player's collision radius (controls.ts) */
 const PLAYER_R = 0.3;
-/** standing up from a sofa: rising over your feet and stepping clear (s) */
+/** standing up from a sofa or a chair: rising over your feet and stepping clear (s) */
 const RISE_T = 0.6;
-/** sitting down on a sofa: turning, and sitting back into it (s) */
+/** sitting down on a sofa or a chair: turning, and sitting back into it (s) */
 const DOWN_T = 0.8;
 
-interface Sofa {
+/**
+ * How you sit back into a sofa or a chair, in its frame (x along its width, z toward its front; m over
+ * the floor it stands on): the places across it, the seat's top, where the hips go, its front edge,
+ * how close someone may be before a place is taken, and where you stand to sit down and to get up
+ * (groups tried in turn, each one's spots nearest to you first: x from the place, z in its frame).
+ */
+interface SeatShape {
+  what: 'sofa' | 'chair';
+  /** a desk chair: a desk in front of it */
+  desk: boolean;
+  places: number[];
+  top: number;
+  hipZ: number;
+  front: number;
+  taken: number;
+  stand: [number, number][][];
+}
+const SOFA_FRONT = SOFA.front + PLAYER_R + 0.03;
+const SOFA_SHAPE: SeatShape = {
+  what: 'sofa',
+  desk: false,
+  places: SOFA.seats,
+  top: SOFA.top,
+  hipZ: SOFA.hipZ,
+  front: SOFA.front,
+  taken: SOFA.taken,
+  stand: [[[0, SOFA_FRONT]], [[0, SOFA_FRONT + 0.12]], [[0, SOFA_FRONT + 0.26]], [[0.3, SOFA_FRONT + 0.05]], [[-0.3, SOFA_FRONT + 0.05]], [[0.3, SOFA_FRONT + 0.26]], [[-0.3, SOFA_FRONT + 0.26]]],
+};
+/**
+ * A chair (props.ts waitingChair and officeChair, imaging.ts officeChair): its seat 0.48 m deep from
+ * z −0.22 to its front edge at 0.26, 0.5 m wide. You step up in front of it; a desk chair's front is
+ * its desk, so beside it (clear of its 0.5 m seat and the wheel star's 0.29 m reach), never behind it.
+ */
+const CHAIR_FRONT = 0.26 + PLAYER_R + 0.03;
+const CHAIR_STAND: [number, number][][] = [
+  [[0, CHAIR_FRONT]],
+  [[0, CHAIR_FRONT + 0.12]],
+  [[0.3, CHAIR_FRONT + 0.04], [-0.3, CHAIR_FRONT + 0.04]],
+  [[0.6, 0.02], [-0.6, 0.02]],
+  [[0.6, 0.2], [-0.6, 0.2]],
+  [[0.62, -0.14], [-0.62, -0.14]],
+];
+/**
+ * A chair's hips: the pelvis 21 cm in front of the backrest's face, about where an NPC's are (the
+ * chair's middle). The sit clip leans back ~20°, so the shoulders, not the lower back, meet an upright
+ * backrest: 14.5 cm (as on the sofa, whose back cushions give) put them 2 cm into it, and the thighs
+ * into the seat's front corners. The hips stay 10 cm over the seat's real top, as on every seat
+ * (avatars.ts): 1 cm higher left the coat under them inside the 8 cm cushion rather than through it
+ * (tests/storyboard.ts sit-chairs).
+ */
+const chairShape = (top: number, back: number, desk: boolean): SeatShape => ({ what: 'chair', desk, places: [0], top, hipZ: back + 0.21, front: 0.26, taken: 0.38, stand: CHAIR_STAND });
+const CHAIRS = {
+  /** the waiting room's (and the lobbies', the visitors'): its seat's top at 0.48, the backrest's face at z −0.185 */
+  waiting: chairShape(0.48, -0.185, false),
+  /** a desk chair (props.ts officeChair): its seat's top at 0.52, the backrest's face at −0.21 */
+  office: chairShape(0.52, -0.21, true),
+  /** the CT console's (imaging.ts officeChair): its seat's top at 0.48, the backrest's face at −0.21 */
+  console: chairShape(0.48, -0.21, true),
+};
+
+/** a sofa, or any other chair you sit back into (what you hold stays in your hands) */
+interface Seating {
   id: string;
+  /** where it stands (a desk chair that rolls: where it was built; frame() is where it is now) */
   prop: PropDef;
-  /** the storey (0 = ground) and its floor height */
+  shape: SeatShape;
+  /** the storey (0 = ground) and its floor height, and how far the thing stands over that floor (Floor 2's vinyl) */
   level: number;
   y: number;
-  /** the aim box (the seat, below the backrest's top) */
+  lift: number;
+  /** the aim box (a sofa: the seat, below the backrest's top; a chair: all of it) */
   box: THREE.Box3;
   center: THREE.Vector3;
   /** its collider in the player's colliders, and that box as built (it is emptied while you sit in it) */
   collider: THREE.Box3 | null;
   solid: THREE.Box3 | null;
+  /** a desk chair that rolls (workstationChairs.ts), and that chair once the workstations are built (deskOf) */
+  rolls: boolean;
+  desk?: DeskChair | null;
 }
 
-/** where you sit: a café chair at its table, or a place on a sofa */
+/** where you sit: a café chair at its table, a place on a sofa, or another chair ('seat') */
 interface Seat {
-  kind: 'chair' | 'sofa';
+  kind: 'chair' | 'sofa' | 'seat';
   id: string;
   /** the avatar root while seated (world), and its floor height */
   x: number;
@@ -468,10 +563,10 @@ interface Seat {
   /** the seat's height above the floor (avatars.ts seatY) */
   seatY: number;
   chair?: Chair;
-  sofa?: Sofa;
+  seating?: Seating;
   /** a sofa: the place across it (its frame's x) */
   lx: number;
-  /** where you stand up to (a sofa: in front of the seat, clear of it; also where you sit down from) */
+  /** where you stand up to (a sofa or chair: clear of it; also where you sit down from) */
   out: { x: number; z: number };
 }
 
@@ -647,18 +742,20 @@ export class Amenities {
   private drinks = new Map<ItemInstance, Drink>();
   private machines: Machine[] = [];
   private chairs: Chair[] = [];
-  private sofas: Sofa[] = [];
+  private sofas: Seating[] = [];
+  /** every other chair you sit back into (the waiting room's, the lobbies', visitors', desk chairs…) */
+  private seats: Seating[] = [];
   private bins: Bin[] = [];
   private vending: Vending | null = null;
   private action: Action | null = null;
   /**
-   * sitting: at a café table (`spots`: your things on it) or on a sofa (your things stay in hand).
-   * `down` while you're still sitting down on a sofa (turning, sitting back): where the body is now.
+   * sitting: at a café table (`spots`: your things on it) or on a sofa or a chair (your things stay in
+   * hand). `down` while you're still sitting down into it (turning, sitting back): where the body is now.
    */
   private seated: { seat: Seat; spots: Spot[]; nextSip: number; mode: CameraMode; down: { t: number; from: THREE.Vector2; facing: number; yaw: number; pitch: number; x: number; z: number; sat: boolean } | null } | null = null;
-  /** on the way to a sofa seat (the controller walks you to stand in front of it), and how long that may take */
+  /** on the way to a sofa's or a chair's seat (the controller walks you to stand by it), and how long that may take */
   private approach: { seat: Seat; path: THREE.Vector2[]; t: number; limit: number } | null = null;
-  /** standing up from a sofa: the body rises from `from` to where the controller already is */
+  /** standing up from a sofa or a chair: the body rises from `from` to where the controller already is */
   private rising: { seat: Seat; t: number; from: THREE.Vector2; eye: THREE.Vector3 } | null = null;
   private seq = 0;
   private time = 0;
@@ -723,15 +820,15 @@ export class Amenities {
           this.extras.push(o);
         }
       } else if (p.kind === 'cafeChair' && p.room === 'cafeteria') {
-        const table = L.props.filter((t) => t.kind === 'cafeTable' && t.room === 'cafeteria').sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z))[0];
-        if (!table) continue;
-        const dir = new THREE.Vector3(table.x - p.x, 0, table.z - p.z);
-        const dist = dir.length();
-        dir.normalize();
-        const half = (table.w ?? 0.8) / 2;
-        this.chairs.push({ id: p.id, x: p.x, z: p.z, rot: p.rot ?? 0, dir, top: (table.h ?? 0.75) + 0.002, edge: dist - half, box: new THREE.Box3(new THREE.Vector3(p.x - 0.23, 0, p.z - 0.23), new THREE.Vector3(p.x + 0.23, 0.9, p.z + 0.23)), center: new THREE.Vector3(p.x, 0.45, p.z) });
+        this.addCafeChair(p, L.props, 0, 0, 0);
       } else if (p.kind === 'sofa') {
-        this.addSofa(p, 0, 0);
+        this.addSeating(p, SOFA_SHAPE, 0, 0, 0);
+      } else if (p.kind === 'chair') {
+        this.addSeating(p, isDeskChair(p) ? CHAIRS.office : CHAIRS.waiting, 0, 0, 0, isDeskChair(p));
+      } else if (p.kind === 'ctConsole') {
+        // the radiographer's chair at the CT console (imaging.ts: in the console's frame, facing it)
+        const at = onProp(p, CONSOLE_SEAT[0], 0, CONSOLE_SEAT[1]);
+        this.addSeating({ id: `${p.id}_chair`, kind: 'chair', room: p.room, x: at.x, z: at.z, rot: (p.rot ?? 0) + Math.PI }, CHAIRS.console, 0, 0, 0);
       } else if (p.kind === 'trash') {
         this.bins.push({ id: p.id, label: 'bin', into: new THREE.Vector3(p.x, 0.62, p.z), box: new THREE.Box3(new THREE.Vector3(p.x - 0.22, 0, p.z - 0.22), new THREE.Vector3(p.x + 0.22, 0.62, p.z + 0.22)), center: new THREE.Vector3(p.x, 0.3, p.z) });
       } else if (p.kind === 'wasteStation') {
@@ -757,8 +854,17 @@ export class Amenities {
         }
       }
     }
-    // the storeys above: the ward's sofas (the staff lounge, the patient rooms)
-    for (const lv of upperLevels(L)) for (const p of lv.props) if (p.kind === 'sofa') this.addSofa(p, lv.index, lv.y);
+    // the storeys above: the ward's sofas (the staff lounge, the patient rooms), its chairs (the lobby's,
+    // the visitors', the station's desk chairs) and the staff lounge's café chairs at their table
+    for (const lv of upperLevels(L)) {
+      for (const p of lv.props) {
+        // (it stands on the floor's vinyl, over the slab you stand on: upperFloor.ts)
+        const lift = vinylLift(lv, p.room);
+        if (p.kind === 'sofa') this.addSeating(p, SOFA_SHAPE, lv.index, lv.y, lift);
+        else if (p.kind === 'chair') this.addSeating(p, isDeskChair(p) ? CHAIRS.office : CHAIRS.waiting, lv.index, lv.y, lift);
+        else if (p.kind === 'cafeChair') this.addCafeChair(p, lv.props, lv.index, lv.y, lift);
+      }
+    }
     this.payment = new Payment({
       scene: d.scene,
       camera: d.camera,
@@ -781,21 +887,59 @@ export class Amenities {
     });
   }
 
-  private addSofa(p: PropDef, level: number, y: number) {
-    // aimed at below the backrest's top: the seat, the arms, the front
-    const box = propBox(p, 0, (SOFA.front + SOFA.back) / 2, SOFA.half * 2, SOFA.front - SOFA.back, y, y + 0.66);
-    // its collider: the box the builder made from the sofa's bounds (floor to the backrest's top)
-    const want = propBox(p, 0, (SOFA.front + SOFA.back) / 2, SOFA.half * 2, SOFA.front - SOFA.back, y, y + 0.82);
+  /** a café chair at the nearest table in its room */
+  private addCafeChair(p: PropDef, props: PropDef[], level: number, y: number, lift: number) {
+    const table = props.filter((t) => t.kind === 'cafeTable' && t.room === p.room).sort((a, b) => Math.hypot(a.x - p.x, a.z - p.z) - Math.hypot(b.x - p.x, b.z - p.z))[0];
+    if (!table) return;
+    const dir = new THREE.Vector3(table.x - p.x, 0, table.z - p.z);
+    const dist = dir.length();
+    dir.normalize();
+    const half = (table.w ?? 0.8) / 2;
+    const f = y + lift;
+    this.chairs.push({ id: p.id, x: p.x, z: p.z, rot: p.rot ?? 0, level, y, lift, dir, top: f + (table.h ?? 0.75) + 0.002, edge: dist - half, box: new THREE.Box3(new THREE.Vector3(p.x - 0.23, f, p.z - 0.23), new THREE.Vector3(p.x + 0.23, f + 0.9, p.z + 0.23)), center: new THREE.Vector3(p.x, f + 0.45, p.z) });
+  }
+
+  /** a sofa, or a chair you sit back into (`rolls`: a desk chair the workstations move: workstationChairs.ts) */
+  private addSeating(p: PropDef, shape: SeatShape, level: number, y: number, lift: number, rolls = false) {
+    const sofa = shape.what === 'sofa';
+    // aimed at: a sofa below the backrest's top (the seat, the arms, the front); a chair, all of it
+    const box = sofa ? propBox(p, 0, (SOFA.front + SOFA.back) / 2, SOFA.half * 2, SOFA.front - SOFA.back, y, y + 0.66) : frameBox(p, -0.26, -0.27, 0.26, 0.27, y, y + lift + shape.top + 0.42);
+    // its collider: the box the builder made from its bounds, floor to top (props.ts: a chair's by its id).
+    // A desk chair's is its own (workstationChairs.ts), found with it.
     let collider: THREE.Box3 | null = null;
-    let best = 0.12;
-    for (const b of this.d.colliders ?? []) {
-      const e = Math.abs(b.min.x - want.min.x) + Math.abs(b.max.x - want.max.x) + Math.abs(b.min.z - want.min.z) + Math.abs(b.max.z - want.max.z) + Math.abs(b.min.y - y);
-      if (e < best) {
-        best = e;
-        collider = b;
+    if (sofa) {
+      const want = propBox(p, 0, (SOFA.front + SOFA.back) / 2, SOFA.half * 2, SOFA.front - SOFA.back, y, y + 0.82);
+      let best = 0.12;
+      for (const b of this.d.colliders ?? []) {
+        const e = Math.abs(b.min.x - want.min.x) + Math.abs(b.max.x - want.max.x) + Math.abs(b.min.z - want.min.z) + Math.abs(b.max.z - want.max.z) + Math.abs(b.min.y - y);
+        if (e < best) {
+          best = e;
+          collider = b;
+        }
       }
+    } else if (p.solid) collider = (this.d.colliders ?? []).find((b) => (b as THREE.Box3 & { name?: string }).name === p.id) ?? null;
+    const s: Seating = { id: p.id, prop: p, shape, level, y, lift, box, center: box.getCenter(new THREE.Vector3()), collider, solid: collider ? collider.clone() : null, rolls };
+    (sofa ? this.sofas : this.seats).push(s);
+  }
+
+  /** a desk chair that rolls: the workstations' own (null: none, or they aren't built yet) */
+  private deskOf(s: Seating): DeskChair | null {
+    if (!s.rolls) return null;
+    if (s.desk === undefined) {
+      const dc = this.d.deskChair?.(s.id);
+      if (!dc) return null;
+      s.desk = dc;
+      s.collider = dc.box;
     }
-    this.sofas.push({ id: p.id, prop: p, level, y, box, center: box.getCenter(new THREE.Vector3()), collider, solid: collider ? collider.clone() : null });
+    return s.desk ?? null;
+  }
+
+  /** where a sofa or chair is now, and the way it faces (a desk chair rolls and swivels) */
+  private frame(s: Seating): { x: number; z: number; rot: number } {
+    const dc = this.deskOf(s);
+    if (!dc) return { x: s.prop.x, z: s.prop.z, rot: s.prop.rot ?? 0 };
+    const c = dc.center();
+    return { x: c.x, z: c.z, rot: dc.home.rot + dc.turn };
   }
 
   private machine(p: PropDef, mug: boolean, cup: [number, number, number], spout: [number, number, number], button: [number, number, number], box: THREE.Box3, stand: [number, number]): Machine {
@@ -869,8 +1013,8 @@ export class Amenities {
   snapshot(): SavedAmenities {
     const st = this.seated;
     const seated = st && (() => {
-      const { chair, sofa, ...seat } = st.seat;
-      return { seat, furniture: (chair ?? sofa)!.id, nextSip: st.nextSip - this.time,
+      const { chair, seating, ...seat } = st.seat;
+      return { seat, furniture: (chair ?? seating)!.id, nextSip: st.nextSip - this.time,
         spots: st.spots.map(p => ({ item: p.inst.id, x: p.pos.x, y: p.pos.y, z: p.pos.z, side: p.side, yaw: p.yaw })) };
     })();
     return { seq: this.seq, sold: this.vending?.sold ?? 0, bills: this.payment.bills(), seated: seated ?? undefined,
@@ -916,18 +1060,19 @@ export class Amenities {
   restoreSeat(saved: SavedAmenities['seated']) {
     if (!saved) return;
     const chair = this.chairs.find(c => c.id === saved.furniture);
-    const sofa = this.sofas.find(s => s.id === saved.furniture);
-    if (!chair && !sofa) return;
-    const seat = { ...saved.seat, chair, sofa };
+    const seating = [...this.sofas, ...this.seats].find(s => s.id === saved.furniture);
+    if (!chair && !seating) return;
+    // a sofa or chair: its place as it stands now (a desk chair is back at its desk in a new world)
+    const seat: Seat = seating ? { ...this.seatOn(seating, saved.seat.lx, false).seat, out: saved.seat.out } : { ...saved.seat, chair };
     const spots = saved.spots.flatMap(p => {
       const inst = this.d.items.items.get(p.item);
       return inst ? [{ inst, drink: this.drinks.get(inst) ?? null, pos: new THREE.Vector3(p.x, p.y, p.z), yaw: p.yaw, side: p.side }] : [];
     });
     this.seated = { seat, spots, nextSip: this.time + saved.nextSip, mode: this.d.cameraMode(), down: null };
-    if (sofa) this.setSolid(sofa, false);
+    if (seating) this.setSolid(seating, false);
     this.d.hands.seated = true;
     const av = this.d.avatar();
-    if (av) { av.seatKind = 'chair'; av.setPosture('sit', undefined, seat.seatY); }
+    if (av) { av.seatKind = seat.kind === 'sofa' ? 'sofa' : 'chair'; av.setPosture('sit', undefined, seat.seatY); }
   }
 
   /** label + inspect text follow the fill and the temperature */
@@ -1031,16 +1176,21 @@ export class Amenities {
     for (const t of this.payment.targets()) out.push(t);
     if (!this.seated) {
       const drink = held.some((i) => this.drinks.has(i));
-      for (const c of this.chairs) {
-        if (this.d.occupied(c.x, c.z, 0.38)) continue;
-        out.push({ key: `use:sit:${c.id}`, target: { kind: 'use', id: `sit:${c.id}`, label: drink ? 'Sit down with your drink' : 'Sit down' }, box: c.box, center: c.center });
-      }
       const ctl = this.d.controller;
-      for (const s of this.sofas) {
-        // (only the ones near you, on your storey)
-        if (Math.abs(s.y - ctl.y) > 1.5 || Math.hypot(s.center.x - ctl.pos.x, s.center.z - ctl.pos.y) > 6) continue;
-        if (!this.sofaSeat(s)) continue;
-        out.push({ key: `use:sofa:${s.id}`, target: { kind: 'use', id: `sofa:${s.id}`, label: drink ? 'Sit down with your drink' : 'Sit on the sofa' }, box: s.box, center: s.center, level: s.level });
+      // (sofas and chairs: only the ones near you, on your storey)
+      const near = (y: number, at: THREE.Vector3) => Math.abs(y - ctl.y) < 1.5 && Math.hypot(at.x - ctl.pos.x, at.z - ctl.pos.y) < 6;
+      for (const c of this.chairs) {
+        if (this.d.occupied(c.x, c.z, 0.38, c.level)) continue;
+        out.push({ key: `use:sit:${c.id}`, target: { kind: 'use', id: `sit:${c.id}`, label: drink ? 'Sit down with your drink' : 'Sit down' }, box: c.box, center: c.center, level: c.level });
+      }
+      for (const s of [...this.sofas, ...this.seats]) {
+        if (!near(s.y, s.center)) continue;
+        // (a desk chair is aimed at where it has rolled to)
+        if (this.deskOf(s)) frameBox(this.frame(s), -0.26, -0.27, 0.26, 0.27, s.y, s.y + s.lift + s.shape.top + 0.42, s.box).getCenter(s.center);
+        if (!s.shape.places.some((lx) => this.placeFree(s, lx))) continue;
+        const sofa = s.shape.what === 'sofa';
+        const id = `${sofa ? 'sofa' : 'seat'}:${s.id}`;
+        out.push({ key: `use:${id}`, target: { kind: 'use', id, label: drink ? 'Sit down with your drink' : sofa ? 'Sit on the sofa' : 'Sit down' }, box: s.box, center: s.center, level: s.level });
       }
     }
     const trash = [...held].reverse().find((i) => DISPOSABLE.has(i.kind));
@@ -1072,7 +1222,7 @@ export class Amenities {
     return { key, target, box: new THREE.Box3().setFromCenterAndSize(center, new THREE.Vector3(0.66, 1.8, 0.66)), center };
   }
 
-  /** with nothing in sight: standing up from a café chair or a sofa */
+  /** with nothing in sight: standing up from a café chair, a sofa or a chair */
   idleTarget(): { key: string; target: InteractTarget } | null {
     if (!this.seated) return null;
     return { key: 'use:stand', target: { kind: 'use', id: 'stand', label: 'Stand up' } };
@@ -1098,7 +1248,8 @@ export class Amenities {
     }
     if (id.startsWith('coffee:')) return this.useMachine(this.machines.find((m) => m.id === id)!);
     if (id.startsWith('sit:')) return this.sit(this.chairs.find((c) => `sit:${c.id}` === id)!);
-    if (id.startsWith('sofa:')) return this.sitSofa(this.sofas.find((s) => `sofa:${s.id}` === id)!);
+    if (id.startsWith('sofa:')) return this.sitIn(this.sofas.find((s) => `sofa:${s.id}` === id)!);
+    if (id.startsWith('seat:')) return this.sitIn(this.seats.find((s) => `seat:${s.id}` === id)!);
     if (id.startsWith('bin:')) return this.toss(this.bins.find((b) => `bin:${b.id}` === id)!);
     if (id === 'vend') return this.buy();
     if (id.startsWith('pay:')) {
@@ -1701,7 +1852,7 @@ export class Amenities {
 
   private sit(c: Chair) {
     if (!c) return;
-    if (this.d.occupied(c.x, c.z, 0.38)) {
+    if (this.d.occupied(c.x, c.z, 0.38, c.level)) {
       this.d.hint('Someone is sitting there', 1500);
       return;
     }
@@ -1728,57 +1879,81 @@ export class Amenities {
     const av = this.d.avatar();
     if (av) {
       av.seatKind = 'chair';
-      av.setPosture('sit', undefined, SEAT_Y);
+      av.setPosture('sit', undefined, c.lift + SEAT_Y);
     }
     this.d.hands.seated = true;
-    const seat: Seat = { kind: 'chair', id: c.id, x: c.x, z: c.z, y: 0, rot: c.rot, seatY: SEAT_Y, chair: c, lx: 0, out: { x: c.x - c.dir.x * 0.12, z: c.z - c.dir.z * 0.12 } };
+    const seat: Seat = { kind: 'chair', id: c.id, x: c.x, z: c.z, y: c.y, rot: c.rot, seatY: c.lift + SEAT_Y, chair: c, lx: 0, out: { x: c.x - c.dir.x * 0.12, z: c.z - c.dir.z * 0.12 } };
     this.seated = { seat, spots, nextSip: this.time + 4 + hash01(`${c.id}:${this.seq}`) * 4, mode: this.d.cameraMode(), down: null };
     const drinking = spots.some((s) => s.drink && s.drink.fill > 0.001);
     this.d.hint(drinking ? 'Sitting down with your drink · [E] or WASD to stand up' : 'Sitting down · [E] or WASD to stand up', 4000);
   }
 
-  /** a place on a sofa that nobody sits on or is about to (people sit ~0.45 m apart at the least) */
-  private sofaFree(s: Sofa, lx: number): boolean {
-    const hip = onProp(s.prop, lx, s.y, SOFA.hipZ, this.v1);
-    return !this.d.occupied(hip.x, hip.z, SOFA.taken, s.level);
-  }
-
-  /** the free place on a sofa nearest to you, or null (sofaSeats) */
-  private sofaSeat(s: Sofa, withOut = false): Seat | null {
-    return this.sofaSeats(s, withOut)[0] ?? null;
+  /** a place on a sofa or a chair that nobody sits on or is about to (people sit ~0.45 m apart on a sofa at the least) */
+  private placeFree(s: Seating, lx: number): boolean {
+    const hip = onProp(this.frame(s), lx, s.y, s.shape.hipZ, this.v1);
+    return !this.d.occupied(hip.x, hip.z, s.shape.taken, s.level);
   }
 
   /**
-   * The free places on a sofa, nearest to you first (a cushion; the middle only while nobody is on
-   * either). `out` (where you stand to sit down and to get up) only when asked: it looks for room,
-   * and a seat with no room in front of it (a chair pushed up to it) comes only if every seat is so.
+   * The free places on a sofa or a chair, nearest to you first (a sofa's cushion; its middle only
+   * while nobody is on either). `out` (where you stand to sit down and to get up) only when asked: it
+   * looks for room, and a place with no room by it (a chair pushed up to a sofa) comes only if every
+   * place is so.
    */
-  private sofaSeats(s: Sofa, withOut = false): Seat[] {
+  private freePlaces(s: Seating, withOut = false): Seat[] {
     const ctl = this.d.controller;
+    const f = this.frame(s);
     const all: { seat: Seat; d: number; room: boolean }[] = [];
-    for (const lx of SOFA.seats) {
-      if (!this.sofaFree(s, lx)) continue;
-      const front = onProp(s.prop, lx, s.y, SOFA.front + 0.35, this.v2);
+    for (const lx of s.shape.places) {
+      if (!this.placeFree(s, lx)) continue;
+      const front = onProp(f, lx, s.y, s.shape.front + 0.35, this.v2);
       // (all else equal, a cushion rather than the seam between them)
-      const d = Math.hypot(front.x - ctl.pos.x, front.z - ctl.pos.y) + (lx === 0 ? 0.08 : 0);
-      // the avatar puts the pelvis 2 cm in front of its root (avatars.ts)
-      const root = onProp(s.prop, lx, s.y, SOFA.hipZ - 0.02);
-      const spot = withOut ? this.standSpot(s, lx) : null;
-      const out = spot ?? (withOut ? onProp(s.prop, lx, s.y, SOFA.front + PLAYER_R + 0.03) : root);
-      all.push({ seat: { kind: 'sofa', id: `${s.id}@${lx}`, x: root.x, z: root.z, y: s.y, rot: s.prop.rot ?? 0, seatY: SOFA.top, sofa: s, lx, out: { x: out.x, z: out.z } }, d, room: !withOut || !!spot });
+      const d = Math.hypot(front.x - ctl.pos.x, front.z - ctl.pos.y) + (lx === 0 && s.shape.places.length > 1 ? 0.08 : 0);
+      all.push({ d, ...this.seatOn(s, lx, withOut) });
     }
     const roomy = all.filter((x) => x.room);
     return (roomy.length ? roomy : all).sort((p, q) => p.d - q.d).map((x) => x.seat);
   }
 
-  /** in front of a sofa seat with room to stand (clear of the sofa and anything else solid), world; null: none */
-  private standSpot(s: Sofa, lx: number): { x: number; z: number } | null {
-    const p = this.v1;
-    for (const [dx, dz] of [[0, 0], [0, 0.12], [0, 0.26], [0.3, 0.05], [-0.3, 0.05], [0.3, 0.26], [-0.3, 0.26]]) {
-      onProp(s.prop, lx + dx, s.y, SOFA.front + PLAYER_R + 0.03 + dz, p);
-      if (this.roomAt(p.x, p.z, s.y, s.collider)) return { x: p.x, z: p.z };
+  /** where you sit at a place on a sofa or chair as it stands now, and (`withOut`) where you stand by it */
+  private seatOn(s: Seating, lx: number, withOut: boolean): { seat: Seat; room: boolean } {
+    const f = this.frame(s);
+    // the avatar puts the pelvis 2 cm in front of its root (avatars.ts)
+    const root = onProp(f, lx, s.y, s.shape.hipZ - 0.02);
+    const spot = withOut ? this.standSpot(s, lx) : null;
+    const out = spot ?? (withOut ? onProp(f, lx, s.y, s.shape.front + PLAYER_R + 0.03) : root);
+    const sofa = s.shape.what === 'sofa';
+    const seat: Seat = { kind: sofa ? 'sofa' : 'seat', id: sofa ? `${s.id}@${lx}` : s.id, x: root.x, z: root.z, y: s.y, rot: f.rot, seatY: s.lift + s.shape.top, seating: s, lx, out: { x: out.x, z: out.z } };
+    return { seat, room: !withOut || !!spot };
+  }
+
+  /**
+   * By a sofa's or chair's place with room to stand, world (null: none): the first of its shape's
+   * spots with room (of each group, the one nearest to you first), clear of it and of anything else solid
+   */
+  private standSpot(s: Seating, lx: number): { x: number; z: number } | null {
+    const f = this.frame(s);
+    const ctl = this.d.controller;
+    for (const group of s.shape.stand) {
+      const spots = group.map(([dx, z]) => onProp(f, lx + dx, s.y, z)).sort((a, b) => Math.hypot(a.x - ctl.pos.x, a.z - ctl.pos.y) - Math.hypot(b.x - ctl.pos.x, b.z - ctl.pos.y));
+      for (const p of spots) if (this.roomBy(s, p.x, p.z)) return { x: p.x, z: p.z };
     }
     return null;
+  }
+
+  /**
+   * Room to stand at (x, z) by a sofa or a chair: clear of everything solid, and of the chair itself
+   * as it is when solid (sitting, its collider is empty; one standing at an angle has an AABB bigger
+   * than its footprint). A sofa's spots are clear of it by their shape (its builder box reaches further).
+   */
+  private roomBy(s: Seating, x: number, z: number): boolean {
+    const own = s.shape.what === 'chair' ? s.solid : null;
+    if (own) {
+      const cx = Math.max(own.min.x, Math.min(x, own.max.x));
+      const cz = Math.max(own.min.z, Math.min(z, own.max.z));
+      if ((x - cx) ** 2 + (z - cz) ** 2 < (PLAYER_R - 0.01) ** 2) return false;
+    }
+    return this.roomAt(x, z, s.y, s.collider);
   }
 
   /** room for the player to stand at (x, z) on the floor at y: nothing solid within reach (but `skip`) */
@@ -1792,12 +1967,15 @@ export class Amenities {
     return true;
   }
 
-  /** E on a sofa: to the nearest free seat you can get to; you walk up to stand in front of it, then turn and sit */
-  private sitSofa(s: Sofa) {
+  /**
+   * E on a sofa or a chair: to the nearest free place you can get to; you walk up to stand by it (in
+   * front, or beside a desk chair), then turn and sit
+   */
+  private sitIn(s: Seating) {
     if (!s) return;
-    const seats = this.sofaSeats(s, true);
+    const seats = this.freePlaces(s, true);
     if (!seats.length) {
-      this.d.hint('No room on the sofa', 1600);
+      this.d.hint(s.shape.what === 'sofa' ? 'No room on the sofa' : 'Someone is sitting there', 1600);
       return;
     }
     const ctl = this.d.controller;
@@ -1812,7 +1990,7 @@ export class Amenities {
         if (path?.length) break;
       }
       if (!path || !path.length) {
-        this.d.hint("Can't get to the sofa from here", 1600);
+        this.d.hint(`Can't get to the ${s.shape.what} from here`, 1600);
         return;
       }
       let len = 0;
@@ -1845,7 +2023,7 @@ export class Amenities {
     return this.d.path ? this.d.path(x, z) : [new THREE.Vector2(x, z)];
   }
 
-  /** walking up to a sofa seat: sit once there; walking off (or another path) calls it off */
+  /** walking up to a sofa's or a chair's seat: sit once there; walking off (or another path) calls it off */
   private approachFrame(dt: number) {
     const ap = this.approach!;
     const ctl = this.d.controller;
@@ -1859,16 +2037,18 @@ export class Amenities {
     // there (or stuck on the way: close enough is fine, the turn covers the rest)
     this.approach = null;
     if (Math.hypot(ctl.pos.x - ap.seat.out.x, ctl.pos.y - ap.seat.out.z) < 0.6) this.sitDown(ap.seat);
-    else this.d.hint("Can't get to the sofa from here", 1600);
+    else this.d.hint(`Can't get to the ${ap.seat.seating?.shape.what ?? 'sofa'} from here`, 1600);
   }
 
-  /** a sofa: turn your back to it and sit back into it (DOWN_T); what you hold stays in your hands */
+  /** a sofa or a chair: turn your back to it and sit back into it (DOWN_T); what you hold stays in your hands */
   private sitDown(seat: Seat) {
-    const s = seat.sofa!;
-    if (!this.sofaFree(s, seat.lx)) {
+    const s = seat.seating!;
+    if (!this.placeFree(s, seat.lx)) {
       this.d.hint('Someone is sitting there', 1500);
       return;
     }
+    // (a desk chair may have rolled while you walked up: its seat where it is now)
+    if (this.deskOf(s)) seat = { ...this.seatOn(s, seat.lx, false).seat, out: seat.out };
     const ctl = this.d.controller;
     const from = new THREE.Vector2(ctl.pos.x, ctl.pos.y);
     this.seated = {
@@ -1889,7 +2069,10 @@ export class Amenities {
     this.d.hint(drinking ? 'Sitting down with your drink · [E] or WASD to stand up' : 'Sitting down · [E] or WASD to stand up', 4000);
   }
 
-  private setSolid(s: Sofa, on: boolean) {
+  private setSolid(s: Seating, on: boolean) {
+    // (a desk chair keeps its own collider: workstationChairs.ts)
+    const dc = this.deskOf(s);
+    if (dc) return dc.setSolid(on);
     if (!s.collider || !s.solid) return;
     if (on) s.collider.copy(s.solid);
     else s.collider.makeEmpty();
@@ -1905,13 +2088,19 @@ export class Amenities {
     if (av) av.setPosture('stand');
     const ctl = this.d.controller;
     const seat = st.seat;
-    if (seat.sofa) {
+    if (seat.seating) {
       // You rise over your feet and step clear (risingFrame). The controller is there already, so
-      // nothing pushes you anywhere and you walk on from there; the sofa is solid again.
+      // nothing pushes you anywhere and you walk on from there; the sofa or chair is solid again.
+      // (Where you sat down from, if there's still room there: else the next spot by it with room.)
+      const s = seat.seating;
+      if (!this.roomBy(s, seat.out.x, seat.out.z)) {
+        const spot = this.standSpot(s, seat.lx);
+        if (spot) seat.out = spot;
+      }
       const from = new THREE.Vector2(st.down ? st.down.x : seat.x, st.down ? st.down.z : seat.z);
       const eye = this.seatedEye(seat, from.x, from.y, new THREE.Vector3());
       if (st.down) eye.lerp(new THREE.Vector3(st.down.from.x, seat.y + EYE, st.down.from.y), 1 - smooth((st.down.t - 0.1) / (DOWN_T - 0.15)));
-      this.setSolid(seat.sofa, true);
+      this.setSolid(s, true);
       ctl.pos.set(seat.out.x, seat.out.z);
       if (this.d.cameraMode() !== 'first') ctl.facing = seat.rot;
       this.rising = { seat, t: 0, from, eye };
@@ -1919,9 +2108,11 @@ export class Amenities {
     } else {
       // a step back from the table, so you don't stand inside it
       ctl.pos.set(seat.out.x, seat.out.z);
-      // your drinks come along (whatever still sits where you left it)
+      // your drinks come along (whatever still sits where you left it); upstairs everything does (World
+      // offers loose things to pick up on the ground floor only)
+      const all = (seat.chair?.level ?? 0) > 0;
       for (const s of st.spots) {
-        if (!s.drink) continue;
+        if (!s.drink && !all) continue;
         if (this.d.items.slotOf(s.inst) || !s.inst.root.parent || s.inst.root.position.distanceTo(s.pos) > 0.05) continue;
         this.d.items.give(s.inst, true);
       }
@@ -1972,7 +2163,7 @@ export class Amenities {
     const fp = this.d.cameraMode() === 'first';
     ctl.pos.set(seat.x, seat.z);
     if (st.down) {
-      // sitting down on a sofa: turn your back to it, then sit back into it
+      // sitting down on a sofa or a chair: turn your back to it, then sit back into it
       const D = st.down;
       D.t += dt;
       const turn = smooth(D.t / 0.45);
@@ -1988,7 +2179,7 @@ export class Amenities {
       if (D.t >= 0.12 && !D.sat) {
         D.sat = true;
         if (av) {
-          av.seatKind = 'sofa';
+          av.seatKind = seat.kind === 'sofa' ? 'sofa' : 'chair';
           av.setPosture('sit', undefined, seat.seatY);
         }
       }
@@ -1997,15 +2188,16 @@ export class Amenities {
       if (D.t >= DOWN_T) st.down = null;
     } else {
       // the camera switched while you sit: first person looks out the way you face; third person
-      // on a sofa (its back to a wall, often) looks at you from the front, a little to the side
+      // on a sofa or chair (its back to a wall, often) looks at you from the front, a little to the
+      // side; at a desk, over your shoulder at the desk
       const mode = this.d.cameraMode();
       if (mode !== st.mode) {
         st.mode = mode;
         if (fp) {
           ctl.yaw = seat.rot - Math.PI;
           ctl.pitch = -0.12;
-        } else if (mode === 'third' && seat.kind === 'sofa') {
-          ctl.yaw = seat.rot + 0.45;
+        } else if (mode === 'third' && seat.seating) {
+          ctl.yaw = seat.rot + 0.45 - (seat.seating.shape.desk ? Math.PI : 0);
           ctl.pitch = -0.2;
         }
       }
@@ -2015,8 +2207,8 @@ export class Amenities {
         this.placeBody(seat.x, seat.z, null, this.seatedEye(seat, seat.x, seat.z, this.v1));
       }
     }
-    // on a sofa, what you hold rests in your lap (third person; a sip takes the hand meanwhile)
-    if (seat.kind === 'sofa' && this.thirdPerson()) {
+    // on a sofa or chair, what you hold rests in your lap (third person; a sip takes the hand meanwhile)
+    if (seat.seating && this.thirdPerson()) {
       for (const inst of this.d.items.heldItems()) {
         const slot = this.d.items.slotOf(inst);
         if (slot !== 'R' && slot !== 'L') continue;
@@ -2040,7 +2232,7 @@ export class Amenities {
     }
   }
 
-  /** getting up from a sofa: rise over your feet, step clear (the controller is there already) */
+  /** getting up from a sofa or a chair: rise over your feet, step clear (the controller is there already) */
   private risingFrame(dt: number) {
     const R = this.rising!;
     R.t += dt;
@@ -2545,8 +2737,8 @@ export class Amenities {
     const st = this.seated;
     const a = this.action;
     return {
-      seated: st ? (st.seat.chair?.id ?? st.seat.sofa?.id ?? null) : null,
-      seat: st ? { kind: st.seat.kind, id: st.seat.id, x: +st.seat.x.toFixed(3), z: +st.seat.z.toFixed(3), y: st.seat.y, seatY: st.seat.seatY, down: !!st.down, out: [+st.seat.out.x.toFixed(3), +st.seat.out.z.toFixed(3)] } : null,
+      seated: st ? (st.seat.chair?.id ?? st.seat.seating?.id ?? null) : null,
+      seat: st ? { kind: st.seat.kind, id: st.seat.id, x: +st.seat.x.toFixed(3), z: +st.seat.z.toFixed(3), y: st.seat.y, rot: +st.seat.rot.toFixed(3), seatY: +st.seat.seatY.toFixed(3), down: !!st.down, out: [+st.seat.out.x.toFixed(3), +st.seat.out.z.toFixed(3)] } : null,
       rising: !!this.rising,
       riseT: this.rising ? +this.rising.t.toFixed(2) : null,
       downT: st?.down ? +st.down.t.toFixed(2) : null,
@@ -2561,6 +2753,11 @@ export class Amenities {
       t: a ? +a.t.toFixed(2) : null,
       held: this.d.items.heldItems().map((i) => ({ id: i.id, label: i.label, slot: this.d.items.slotOf(i) })),
       sofas: this.sofas.map((s) => ({ id: s.id, level: s.level, solid: !!s.collider && !s.collider.isEmpty(), collider: !!s.collider })),
+      // every other chair: where it is now, the way it faces, its seat's height over the floor you stand on
+      seats: this.seats.map((s) => {
+        const f = this.frame(s);
+        return { id: s.id, level: s.level, x: +f.x.toFixed(3), z: +f.z.toFixed(3), rot: +f.rot.toFixed(3), seatY: +(s.lift + s.shape.top).toFixed(3), desk: s.shape.desk, rolls: !!s.desk, solid: !!s.collider && !s.collider.isEmpty(), collider: !!s.collider };
+      }),
     };
   }
 
@@ -2569,7 +2766,7 @@ export class Amenities {
    * cup's rim on it, the hips, the head and the feet are (world, m) and how far the cup is tipped;
    * 'markers' shows the lip (red) and the rim point (green) as dots; 'hold' stops a sip's clock at
    * that many seconds (null: runs on); 'targets' lists what is on offer now; 'cam' frames the avatar
-   * for a screenshot (null gives the camera back); 'sofaWay' (a sofa's id): the seat E would walk you
+   * for a screenshot (null gives the camera back); 'sofaWay' (a sofa's or chair's id): the seat E would walk you
    * to from here, the spot in front of it, the walk, and what is solid round that spot; 'way' ([x, z],
    * or nothing for the vending machine's reader): your walk there, and the nav grid's.
    */
@@ -2611,8 +2808,8 @@ export class Amenities {
       return { from: [+ctl.pos.x.toFixed(3), +ctl.pos.y.toFixed(3)], to: [+to.x.toFixed(3), +to.y.toFixed(3)], fine: r2(this.wayTo(to.x, to.y, ctl.y)), grid: r2(this.d.path ? this.d.path(to.x, to.y) : null) };
     }
     if (op === 'sofaWay') {
-      const s = this.sofas.find((x) => x.id === arg);
-      const seats = s ? this.sofaSeats(s, true) : [];
+      const s = [...this.sofas, ...this.seats].find((x) => x.id === arg);
+      const seats = s ? this.freePlaces(s, true) : [];
       const seat = (s && seats.find((x) => this.wayTo(x.out.x, x.out.z, s.y)?.length)) || seats[0];
       if (!s || !seat) return null;
       const path = this.wayTo(seat.out.x, seat.out.z, s.y);
@@ -2770,7 +2967,7 @@ export class Amenities {
     this.payment.dispose();
     this.reachHands.dispose();
     for (const m of this.markers ?? []) m.removeFromParent();
-    for (const s of this.sofas) this.setSolid(s, true);
+    for (const s of [...this.sofas, ...this.seats]) this.setSolid(s, true);
     this.drinks.clear();
   }
 }

@@ -49,6 +49,10 @@ export interface ExtLight {
 
 export interface ExteriorBuilt {
   colliders: THREE.Box3[];
+  /** the buildings round the block: solid (they are in `colliders` too), and the camera stays out of them */
+  buildings: THREE.Box3[];
+  /** the planting islands' lawn and mulch (ISLAND_TOP high): you step up onto them, the van drives over them, NPC routes keep off */
+  planting: THREE.Box3[];
   lights: ExtLight[];
   /** the ground material (kept for BuiltWorld.night.groundMat) */
   groundMat: THREE.MeshStandardMaterial;
@@ -86,6 +90,8 @@ export interface Plan {
   perimZ1: number;
   streetZ0: number;
   streetZ1: number;
+  /** the road round the block (the street is its south side): the side roads' x spans, the service road's z span */
+  ring: { west: [number, number]; east: [number, number]; north: [number, number] };
   doors: { x0: number; x1: number; room: RoomDef }[];
   ems: { x0: number; x1: number; cx: number };
   walkin: { cx: number } | null;
@@ -149,6 +155,8 @@ export function lotPlan(layout: LayoutDef): Plan {
     perimZ1: lotZ1 + 2.2,
     streetZ0: lotZ1 + 4.2,
     streetZ1: lotZ1 + 14.2,
+    // the side roads clear the campus hedges, the street lights and the buildings beside the lot
+    ring: { west: [ext.x - 17, ext.x - 3], east: [ext.x + ext.w + 3, ext.x + ext.w + 17], north: [-29.5, -7.5] },
     doors,
     ems,
     walkin: walkX === null ? null : { cx: walkX },
@@ -185,6 +193,7 @@ export function buildExterior(layout: LayoutDef, parts: { root: THREE.Group; tal
   const plan = lotPlan(layout);
   const rnd = rng(2024);
   const colliders: THREE.Box3[] = [];
+  const planting: THREE.Box3[] = [];
   const lights: ExtLight[] = [];
   const site = new THREE.Group(); // casts sun shadows
   const flat = new THREE.Group(); // ground-level surfaces
@@ -212,17 +221,19 @@ export function buildExterior(layout: LayoutDef, parts: { root: THREE.Group; tal
   const lampXs = plan.lamps.map((p) => p.x);
   const stripGaps: [number, number][] = [plan.dropoff, plan.apron, plan.clinicPlaza, ...plan.crossings.map((x): [number, number] => [x - 1.0, x + 1.0])];
   for (const [a, b] of subtractSpans(plan.lotX0 + 0.4, plan.lotX1 - 0.4, stripGaps)) {
-    colliders.push(island(site, a, plan.stripZ0, b, plan.stripZ1, (a * 7) % 3 < 1 ? 'mulch' : 'lawn'));
+    planting.push(island(site, a, plan.stripZ0, b, plan.stripZ1, (a * 7) % 3 < 1 ? 'mulch' : 'lawn'));
     const zc = (plan.stripZ0 + plan.stripZ1) / 2;
     for (let x = a + 2.2; x < b - 2; x += 7.5 + rnd() * 2.5) {
       if (lampXs.some((lx) => Math.abs(lx - x) < 4.6)) continue;
-      tree(site, x, zc, { h: 6.5 + rnd() * 2.5, r: 2.2 + rnd() * 0.9, seed: Math.floor(rnd() * 1e6) });
+      const t = { h: 6.5 + rnd() * 2.5, r: 2.2 + rnd() * 0.9, seed: Math.floor(rnd() * 1e6) };
+      tree(site, x, zc, t);
+      colliders.push(trunkCollider(x, zc, t.h));
     }
     for (const x of [a + 0.9, b - 0.9]) if (b - a > 3) shrub(site, x, zc, 0.65, 0.8, Math.floor(rnd() * 1e6));
   }
   const poleXs: number[] = [];
   for (const [a, b] of subtractSpans(plan.lotX0, plan.lotX1, plan.driveways)) {
-    colliders.push(island(site, a, plan.aisleZ1, b, plan.perimZ1, 'lawn'));
+    planting.push(island(site, a, plan.aisleZ1, b, plan.perimZ1, 'lawn'));
     const zc = (plan.aisleZ1 + plan.perimZ1) / 2;
     // perimeter LED area lights (single head over the aisle) every ~24 m
     for (let x = a + 5; x < b - 3; x += 24) {
@@ -236,11 +247,20 @@ export function buildExterior(layout: LayoutDef, parts: { root: THREE.Group; tal
       lights.push({ kind: 'spot', pos: w, target: w.clone().setY(0).add(new THREE.Vector3(0, 0, -2.5)), color: '#ffdcb4', intensity: 100, distance: 25, angle: 1.15, penumbra: 0.7 });
       colliders.push(boxCollider(x, zc - 0.3, 0.4, 0.4, 2));
     }
-    for (let x = a + 3; x < b - 2; x += 9 + rnd() * 3) if (!poleXs.some((px) => Math.abs(px - x) < 4)) tree(site, x, zc, { h: 7 + rnd() * 2.5, r: 2.4 + rnd() * 0.8, seed: Math.floor(rnd() * 1e6) });
+    for (let x = a + 3; x < b - 2; x += 9 + rnd() * 3) {
+      if (poleXs.some((px) => Math.abs(px - x) < 4)) continue;
+      const t = { h: 7 + rnd() * 2.5, r: 2.4 + rnd() * 0.8, seed: Math.floor(rnd() * 1e6) };
+      tree(site, x, zc, t);
+      colliders.push(trunkCollider(x, zc, t.h));
+    }
     for (let x = a + 1; x < b - 0.8; x += 1.25) shrub(site, x, zc + 0.35, 0.55, 0.6 + rnd() * 0.2, Math.floor(rnd() * 1e6));
   }
   // lawns + trees beside the building (west / east of the façade)
-  for (const [x, z] of [[plan.lotX0 + 4, plan.D - 6], [plan.lotX0 + 5, plan.D - 15], [plan.lotX1 - 5, plan.D - 5], [plan.lotX1 - 4, plan.D - 14], [plan.lotX0 + 3, plan.D - 21]] as [number, number][]) tree(site, x, z, { h: 8 + rnd() * 2, r: 2.8, seed: Math.floor(rnd() * 1e6) });
+  for (const [x, z] of [[plan.lotX0 + 4, plan.D - 6], [plan.lotX0 + 5, plan.D - 15], [plan.lotX1 - 5, plan.D - 5], [plan.lotX1 - 4, plan.D - 14], [plan.lotX0 + 3, plan.D - 21]] as [number, number][]) {
+    const t = { h: 8 + rnd() * 2, r: 2.8, seed: Math.floor(rnd() * 1e6) };
+    tree(site, x, z, t);
+    colliders.push(trunkCollider(x, z, t.h));
+  }
   for (const [x0, x1] of [[plan.lotX0, -0.2], [plan.W + 0.2, plan.lotX1]] as [number, number][]) flat.add(new THREE.Mesh(flatGeo(x0 + (x0 < 0 ? 0 : 0.02), 0, x1, plan.D, 0.004), extPbr('grass', { color: '#b3bd9a', tile: 1.6, roughness: 1 })));
   for (const x of [-1.4, plan.W + 1.4]) flat.add(new THREE.Mesh(flatGeo(x - 1.0, -0.4, x + 1.0, plan.D, 0.012), extPbr('sidewalk', { color: '#d6d2ca', tile: 2.0, roughness: 0.9 })));
 
@@ -267,6 +287,7 @@ export function buildExterior(layout: LayoutDef, parts: { root: THREE.Group; tal
   }
   colliders.push(bin(site, plan.ems.cx - 6.8, plan.F + 0.55));
   hydrant(site, plan.lotX0 + 26.5, plan.perimZ1 - 0.35, Math.PI);
+  colliders.push(Object.assign(boxCollider(plan.lotX0 + 26.5, plan.perimZ1 - 0.35, 0.16, 0.16, 0.7), { name: 'hydrant' }));
 
   // ── signs: monument at the main driveway, wayfinding + ambulance-only posts ──
   const blue = '#1d4e89';
@@ -292,7 +313,7 @@ export function buildExterior(layout: LayoutDef, parts: { root: THREE.Group; tal
   carsMerged.userData.parked = cars;
   parts.root.add(carsMerged);
   const hideForProbe: THREE.Object3D[] = [carsMerged];
-  return finishExterior(layout, plan, { parts, site, flat, skin, glow, ground, colliders, lights, hideForProbe });
+  return finishExterior(layout, plan, { parts, site, flat, skin, glow, ground, colliders, planting, lights, hideForProbe });
 }
 
 function groundMesh(root: THREE.Object3D): THREE.Object3D {
@@ -307,12 +328,13 @@ interface Build {
   glow: THREE.MeshStandardMaterial;
   ground: { mat: THREE.MeshStandardMaterial; wet: { value: number } };
   colliders: THREE.Box3[];
+  planting: THREE.Box3[];
   lights: ExtLight[];
   hideForProbe: THREE.Object3D[];
 }
 
 function finishExterior(layout: LayoutDef, plan: Plan, b: Build): ExteriorBuilt {
-  const { parts, site, flat, skin, glow, ground, colliders, lights } = b;
+  const { parts, site, flat, skin, glow, ground, colliders, planting, lights } = b;
   const H = plan.H;
   const top = H + 0.95;
   // ── building skin: cladding + interior-mapped windows on every façade ──
@@ -355,11 +377,11 @@ function finishExterior(layout: LayoutDef, plan: Plan, b: Build): ExteriorBuilt 
   const plaque = signFace('ems-plaque', 1.1, 0.5, rowsDraw([{ t: 'EMERGENCY', c: '#ffffff', s: 1, w: 800 }, { t: 'Ambulance entrance', c: '#ffffff', s: 0.75, w: 500 }], '#b3201c'), 0.6);
   add(skin, G.plane(1.1, 0.5), plaque, plan.ems.x1 + 1.0, 1.75, plan.F + 0.009);
   // ── the street, and the town around the hospital (campus, garage, river, far bank) ──
-  beyondTheLot(flat, plan, glow);
+  beyondTheLot(flat, plan, glow, lights, colliders);
   const far = new THREE.Group();
   const edge = new THREE.Group();
-  const sur = !surroundOn() ? { colliders: [], lights: [], setNight() {} } : buildSurroundings(edge, far, { W: plan.W, D: plan.D, lotX0: plan.lotX0, lotX1: plan.lotX1, perimZ1: plan.perimZ1, streetZ0: plan.streetZ0, streetZ1: plan.streetZ1, driveways: plan.driveways }, { shrub, tree, glow });
-  colliders.push(...sur.colliders);
+  const sur = !surroundOn() ? { colliders: [], buildings: [], lights: [], setNight() {} } : buildSurroundings(edge, far, { W: plan.W, D: plan.D, lotX0: plan.lotX0, lotX1: plan.lotX1, perimZ1: plan.perimZ1, streetZ0: plan.streetZ0, streetZ1: plan.streetZ1, driveways: [...plan.driveways, plan.ring.west, plan.ring.east], walk: walkBounds(plan) }, { shrub, tree, glow });
+  colliders.push(...sur.colliders, ...sur.buildings);
   lights.push(...sur.lights);
   // ── merge (one mesh per material) ──
   const litMats = new Set<THREE.MeshStandardMaterial>();
@@ -409,6 +431,8 @@ function finishExterior(layout: LayoutDef, plan: Plan, b: Build): ExteriorBuilt 
   };
   return {
     colliders,
+    buildings: sur.buildings,
+    planting,
     lights,
     groundMat: ground.mat,
     probe,
@@ -814,6 +838,11 @@ export function inRanges(x: number, ranges: [number, number][], pad = 0): boolea
 /** axis-aligned collider from center + half sizes (y from 0) */
 export function boxCollider(cx: number, cz: number, hx: number, hz: number, h = 2): THREE.Box3 {
   return new THREE.Box3(new THREE.Vector3(cx - hx, 0, cz - hz), new THREE.Vector3(cx + hx, h, cz + hz));
+}
+
+/** a street light's or lantern's pole */
+export function poleCollider(x: number, z: number): THREE.Box3 {
+  return Object.assign(boxCollider(x, z, 0.11, 0.11, 2.5), { name: 'street light' });
 }
 
 /** a flat horizontal quad (top face only) with world-aligned UVs, at height y */
@@ -1310,7 +1339,16 @@ export function shrub(parent: THREE.Object3D, x: number, z: number, r: number, h
   crown(parent, leafMaterial('#86946e'), x, y0 + h * 0.45, z, r, h * 0.55, r, Math.round(24 + r * r * 60), 0.5, rnd);
 }
 
-/** raised planting island: rounded concrete curb, lawn or mulch top; returns its collider */
+/** a tree's trunk as a collider (tree() draws it: radius 0.11 + h·0.012 at the foot) */
+export function trunkCollider(x: number, z: number, h: number): THREE.Box3 {
+  const r = 0.11 + h * 0.012;
+  return Object.assign(boxCollider(x, z, r, r, 2.5), { name: 'trunk' });
+}
+
+/** a planting island's lawn or mulch: its height above the lot (m) */
+export const ISLAND_TOP = 0.125;
+
+/** raised planting island: rounded concrete curb, lawn or mulch top; returns its footprint */
 export function island(parent: THREE.Object3D, x0: number, z0: number, x1: number, z1: number, top: 'lawn' | 'mulch' = 'lawn'): THREE.Box3 {
   const curb = extPbr('sidewalk', { color: '#d9d6cf', tile: 1.3, roughness: 0.95 });
   const cw = 0.15;
@@ -1320,7 +1358,7 @@ export function island(parent: THREE.Object3D, x0: number, z0: number, x1: numbe
   add(parent, G.rbox(cw, ch, z1 - z0 - 2 * cw + 0.02, 0.035), curb, x0 + cw / 2, ch / 2 - 0.02, (z0 + z1) / 2);
   add(parent, G.rbox(cw, ch, z1 - z0 - 2 * cw + 0.02, 0.035), curb, x1 - cw / 2, ch / 2 - 0.02, (z0 + z1) / 2);
   const mat = top === 'lawn' ? extPbr('grass', { color: '#b3bd9a', tile: 1.6, roughness: 1 }) : extPbr('bark', { color: '#5a4a3e', tile: 0.8, roughness: 1 });
-  parent.add(new THREE.Mesh(flatGeo(x0 + cw - 0.01, z0 + cw - 0.01, x1 - cw + 0.01, z1 - cw + 0.01, 0.125), mat));
+  parent.add(new THREE.Mesh(flatGeo(x0 + cw - 0.01, z0 + cw - 0.01, x1 - cw + 0.01, z1 - cw + 0.01, ISLAND_TOP), mat));
   return boxCollider((x0 + x1) / 2, (z0 + z1) / 2, (x1 - x0) / 2, (z1 - z0) / 2, 0.6);
 }
 
@@ -1882,21 +1920,103 @@ export function monumentSign(g: THREE.Object3D, x: number, z: number, rot: numbe
 
 // ───────────────────────────── beyond the lot ─────────────────────────────
 
-export function beyondTheLot(g: THREE.Object3D, plan: Plan, glow: THREE.Material) {
+/** the road round the block, beyond the lot, as rects a car can drive on: the street (up to its far curb), the side roads, the service road */
+export function ringRoads(plan: Plan): { x0: number; z0: number; x1: number; z1: number }[] {
+  const { west, east, north } = plan.ring;
+  const far = plan.streetZ1 - 0.15;
+  return [
+    { x0: west[0], z0: plan.streetZ0, x1: east[1], z1: far },
+    { x0: west[0], z0: north[0], x1: west[1], z1: far },
+    { x0: east[0], z0: north[0], x1: east[1], z1: far },
+    { x0: west[0], z0: north[0], x1: east[1], z1: north[1] },
+  ];
+}
+
+/** the street's surface: below the lot, past its curb (m) */
+export const STREET_Y = -0.15;
+/** the grass beyond the lot, a little below the paving (m) */
+const FIELD_Y = -0.03;
+
+/** how far you can walk: round the block with the ambulance's road, a step past its outer edges, and down to the river's railing */
+export function walkBounds(plan: Plan): { minX: number; maxX: number; minZ: number; maxZ: number } {
+  const { west, east, north } = plan.ring;
+  return { minX: west[0] - 1, maxX: east[1] + 1, minZ: north[0] - 2, maxZ: riverPlan(plan).Q - 0.35 };
+}
+
+/** the height of the ground outdoors (the planting islands aside): down on the street, up on its sidewalks; null indoors */
+export function siteHeight(layout: LayoutDef): (x: number, z: number) => number | null {
+  const plan = lotPlan(layout);
+  const bank = elevatorBanks(layout)[0];
+  const sh = bank ? shaftExtent(bank) : null;
+  const { Q } = riverPlan(plan);
+  const paved = [
+    ...ringRoads(plan).slice(1),
+    { x0: plan.lotX0, z0: 0, x1: plan.lotX1, z1: plan.streetZ0 },
+    { x0: -Infinity, z0: plan.streetZ1, x1: Infinity, z1: plan.streetZ1 + 2.2 },
+    { x0: -Infinity, z0: Q - 3.6, x1: Infinity, z1: Q },
+  ];
+  return (x, z) => {
+    if (x > 0 && x < plan.W && z > 0 && z < plan.D) return null;
+    if (sh && x > sh.x0 && x < sh.x1 && z > sh.z0 && z <= sh.z1) return null;
+    if (z > plan.streetZ0 && z < plan.streetZ1) return STREET_Y;
+    return paved.some((r) => x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1) ? 0 : FIELD_Y;
+  };
+}
+
+export function beyondTheLot(g: THREE.Object3D, plan: Plan, glow: THREE.Material, lights: ExtLight[], colliders: THREE.Box3[]) {
+  // (only what you can walk up to is solid)
+  const wb = walkBounds(plan);
+  const solidAt = (box: THREE.Box3) => void (box.max.x > wb.minX - 1 && box.min.x < wb.maxX + 1 && colliders.push(box));
   const rnd = rng(404);
   const x0 = plan.lotX0 - 170;
   const x1 = plan.lotX1 + 170;
   const cx = (x0 + x1) / 2;
   const len = x1 - x0;
-  const roadY = -0.15;
-  g.add(new THREE.Mesh(flatGeo(x0, plan.streetZ0, x1, plan.streetZ1, roadY), extPbr('lot_asphalt', { color: '#8d8d92', tile: 3.4, roughness: 0.92 })));
+  const roadY = STREET_Y;
+  const asphalt = extPbr('lot_asphalt', { color: '#8d8d92', tile: 3.4, roughness: 0.92 });
+  g.add(new THREE.Mesh(flatGeo(x0, plan.streetZ0, x1, plan.streetZ1, roadY), asphalt));
   const zc = (plan.streetZ0 + plan.streetZ1) / 2;
   const yellow = solid('#d4a12a', 0.62);
   const white = solid('#d8d6ce', 0.62);
+  // the rest of the road round the block: the service road behind the ED (from the medical office
+  // building to past the garage) and a side road down each side of the campus to the street, dashed
+  // down the middle, a stop bar across the lane coming down to the street
+  const { west, east, north } = plan.ring;
+  const sz = (north[0] + north[1]) / 2;
+  g.add(new THREE.Mesh(flatGeo(west[0], north[0], plan.lotX1 + 60, north[1], 0.0), asphalt));
+  for (let x = west[0] + 2; x < plan.lotX1 + 58; x += 6) if (!inRanges(x, [west, east], 1.5)) add(g, G.box(3, 0.004, 0.12), white, x, 0.006, sz);
+  const stopZ = plan.streetZ0 - 1.4;
+  for (const [a, b] of [west, east]) {
+    const sx = (a + b) / 2;
+    g.add(new THREE.Mesh(flatGeo(a, north[1], b, plan.streetZ0 - 0.16, 0.0), asphalt));
+    for (let z = north[1] + 1.5; z < stopZ - 4; z += 6) add(g, G.box(0.12, 0.004, 3), white, sx, 0.006, z + 1.5);
+    add(g, G.box(sx - a - 0.3, 0.004, 0.45), white, (a + sx) / 2, 0.006, stopZ);
+  }
+  // street lights round the loop: on the lot side of each side road, staggered along both sides of
+  // the service road (clear of the junctions), each head over the road and lit at night
+  const loopPole = solid('#7c8287', 0.45, 0.7);
+  const loopHead = solid('#5d6368', 0.5, 0.5);
+  const loopLight = (x: number, z: number, dx: number, dz: number) => {
+    add(g, G.cyl(0.08, 0.11, 8.2, 10), loopPole, x, 4.1, z);
+    solidAt(poleCollider(x, z));
+    add(g, G.box(dx ? 2.0 : 0.08, 0.08, dz ? 2.0 : 0.08), loopPole, x + dx * 0.95, 8.05, z + dz * 0.95);
+    add(g, G.rbox(dx ? 0.7 : 0.36, 0.14, dz ? 0.7 : 0.36, 0.05), loopHead, x + dx * 2.0, 7.98, z + dz * 2.0);
+    add(g, G.box(dx ? 0.5 : 0.26, 0.02, dz ? 0.5 : 0.26), glow, x + dx * 2.0, 7.9, z + dz * 2.0);
+    const head = new THREE.Vector3(x + dx * 2.0, 7.8, z + dz * 2.0);
+    lights.push({ kind: 'spot', pos: head, target: new THREE.Vector3(head.x + dx * 3, 0, head.z + dz * 3), color: '#ffd9ae', intensity: 120, distance: 30, angle: 1.05, penumbra: 0.7 });
+  };
+  for (const z of [-3, 12, 27, 42]) {
+    loopLight(west[1] + 0.4, z, -1, 0);
+    loopLight(east[0] - 0.4, z, 1, 0);
+  }
+  for (const x of [0, 30, 60]) loopLight(x, north[1] + 0.4, 0, -1);
+  for (const x of [(west[0] + west[1]) / 2, 15, 45, 75, (east[0] + east[1]) / 2]) loopLight(x, north[0] - 0.4, 0, 1);
   const [d0, d1] = plan.driveways[0];
   // the double yellow stops either side of the crosswalk (its bars would lie flush on the paint)
   for (const [a, b] of subtractSpans(x0, x1, [[d0 - 1.5, d1 + 1.5]], 0.5)) for (const dz of [-0.1, 0.1]) add(g, G.box(b - a, 0.004, 0.1), yellow, (a + b) / 2, roadY + 0.003, zc + dz);
-  for (const z of [plan.streetZ0 + 0.55, plan.streetZ1 - 0.55]) add(g, G.box(len, 0.004, 0.12), white, cx, roadY + 0.003, z);
+  // the edge lines (the near one stops where the side roads come in)
+  for (const [a, b] of subtractSpans(x0, x1, [west, east], 0.5)) add(g, G.box(b - a, 0.004, 0.12), white, (a + b) / 2, roadY + 0.003, plan.streetZ0 + 0.55);
+  add(g, G.box(len, 0.004, 0.12), white, cx, roadY + 0.003, plan.streetZ1 - 0.55);
   // driveway crosswalk ladders over the street at the main driveway
   for (let x = d0 - 1; x < d1 + 1; x += 0.8) add(g, G.box(0.42, 0.004, plan.streetZ1 - plan.streetZ0 - 1.6), white, x, roadY + 0.003, zc);
   const curb = extPbr('sidewalk', { color: '#cfcbc3', tile: 1.2, roughness: 0.9 });
@@ -1906,8 +2026,8 @@ export function beyondTheLot(g: THREE.Object3D, plan: Plan, glow: THREE.Material
   // (the promenade, the river and the far bank are in surroundings.ts)
   const { Q, bx, bridgeHalf } = riverPlan(plan);
   const field = extPbr('grass', { color: '#9aa37e', tile: 3.5, roughness: 1 });
-  g.add(new THREE.Mesh(flatGeo(x0, -220, x1, plan.streetZ0 - 0.16, -0.03), field));
-  g.add(new THREE.Mesh(flatGeo(x0, plan.streetZ1 + 2.2, x1, Q - 3.5, -0.03), field));
+  g.add(new THREE.Mesh(flatGeo(x0, -220, x1, plan.streetZ0 - 0.16, FIELD_Y), field));
+  g.add(new THREE.Mesh(flatGeo(x0, plan.streetZ1 + 2.2, x1, Q - 3.5, FIELD_Y), field));
   // cobra-head street lights along the far side (glow only); none in the bridge's approach
   const clear = (x: number, m: number) => Math.abs(x - bx) > bridgeHalf + m;
   const pole = solid('#7c8287', 0.45, 0.7);
@@ -1915,6 +2035,7 @@ export function beyondTheLot(g: THREE.Object3D, plan: Plan, glow: THREE.Material
     if (!clear(x, 1)) continue;
     const z = plan.streetZ1 + 0.9;
     add(g, G.cyl(0.08, 0.11, 8.2, 10), pole, x, 4.1, z);
+    solidAt(poleCollider(x, z));
     add(g, G.box(0.08, 0.08, 2.0), pole, x, 8.05, z - 0.95);
     add(g, G.rbox(0.36, 0.14, 0.7, 0.05), solid('#5d6368', 0.5, 0.5), x, 7.98, z - 2.0);
     add(g, G.box(0.26, 0.02, 0.5), glow, x, 7.9, z - 2.0);
@@ -1923,7 +2044,9 @@ export function beyondTheLot(g: THREE.Object3D, plan: Plan, glow: THREE.Material
   for (let x = Math.ceil(x0 / 17) * 17; x < x1; x += 15 + rnd() * 8) {
     const z = plan.streetZ1 + 4.5 + rnd() * 2;
     const t = { h: 7 + rnd() * 3, r: 2.6 + rnd() * 1.2, seed: Math.floor(rnd() * 1e6), cards: 0.55 };
-    if (clear(x, 1.5)) tree(g, x, z, t);
+    if (!clear(x, 1.5)) continue;
+    tree(g, x, z, t);
+    solidAt(trunkCollider(x, z, t.h));
   }
 }
 

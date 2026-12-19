@@ -133,7 +133,8 @@ try {
     return (await cab()).grab;
   };
   const closeAll = async () => {
-    for (const u of (await cab()).units) for (const p of u.parts) if (p.goal) await ev(`__acWorld.cabinetOp('snap', ${JSON.stringify({ key: p.key, open: 0 })})`);
+    // (and those already swinging shut: one closing itself far from you would still be swinging when you get there)
+    for (const u of (await cab()).units) for (const p of u.parts) if (p.goal || p.open > 0) await ev(`__acWorld.cabinetOp('snap', ${JSON.stringify({ key: p.key, open: 0 })})`);
     await page.waitForTimeout(200);
   };
 

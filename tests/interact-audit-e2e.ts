@@ -143,12 +143,14 @@ function pageTargets(): Target[] {
     const cat: Cat = it.caseItemId ? 'belonging' : it.pickable ? 'item' : 'item-inspect';
     push({ key: `item:${it.id}`, label: it.pickable ? `Pick up ${it.label}` : `Inspect ${it.label}`, cat, level: 0, box: b3(it.box), name: `${it.label} [${it.id}]`, id: it.id });
   }
-  // amenities: the coffee machines, every café chair, every sofa, the vending machine (bins: only holding trash)
+  // amenities: the coffee machines, every café chair, every sofa and every other chair, the vending machine
+  // (bins: only holding trash)
   const A = R.amenities;
   for (const m of A.machines) push({ key: `use:${m.id}`, label: 'Make a coffee', cat: 'coffee', level: 0, box: b3(m.box), name: `coffee machine [${m.id}]`, id: m.id });
   const offered = new Set(A.targets().map((x: { key: string }) => x.key));
-  for (const c of A.chairs) push({ key: `use:sit:${c.id}`, label: 'Sit down', cat: 'chair', level: 0, box: b3(c.box), name: `café chair [${c.id}]${offered.has(`use:sit:${c.id}`) ? '' : ' (taken)'}`, id: c.id });
+  for (const c of A.chairs) push({ key: `use:sit:${c.id}`, label: 'Sit down', cat: 'chair', level: c.level ?? 0, box: b3(c.box), name: `café chair [${c.id}]${offered.has(`use:sit:${c.id}`) ? '' : ' (taken)'}`, id: c.id });
   for (const s of A.sofas) push({ key: `use:sofa:${s.id}`, label: 'Sit on the sofa', cat: 'sofa', level: s.level ?? 0, box: b3(s.box), name: `sofa [${s.id}]`, id: s.id });
+  for (const s of A.seats) push({ key: `use:seat:${s.id}`, label: 'Sit down', cat: 'chair', level: s.level ?? 0, box: b3(s.box), name: `chair [${s.id}]`, id: s.id });
   if (A.vending) push({ key: 'use:vend', label: 'Buy a drink (vending machine)', cat: 'vending', level: 0, box: b3(A.vending.box), name: 'vending machine', id: 'vend' });
   for (const b of A.bins) push({ key: `use:bin:${b.id}`, label: 'Throw away the …', cat: 'bin', level: 0, box: b3(b.box), name: `${b.label} [${b.id}]`, id: b.id });
   // hand hygiene: rub dispensers, sinks (soap dispenser and basin), mask boxes, glove boxes; the bins take a mask off
@@ -1155,7 +1157,7 @@ try {
   if (want('elevator') && matches('elev:east:call:0')) await elevatorTrip(A, all, 0);
   if (want('stairs')) await stairs(A);
   if (want('floor2')) {
-    await run('floor2', pick(['ward', 'sofa', 'rub', 'wash', 'mask', 'gloves', 'fixture'], 1));
+    await run('floor2', pick(['ward', 'chair', 'sofa', 'rub', 'wash', 'mask', 'gloves', 'fixture'], 1));
     await maskBins(A, all, 1);
     if (matches('elev:east:call:1')) await elevatorTrip(A, all, 1);
   }

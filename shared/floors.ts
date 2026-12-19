@@ -116,8 +116,9 @@ function patientRoom(num: number, x0: number, z0: number, W: number, D: number, 
   // the visitor's chair: a metre toward the window from the bed where the room is deep enough (9 m);
   // in the 7 m rooms that put it 5 cm off the sofa's front and 37 cm off the bed's foot (you couldn't
   // get to the sofa, nor round the bed's foot to its window side): there it stands against the TV
-  // wall by the bed's foot, facing the bed, and the window side stays open
-  const chair = uBed - 1.0 >= 2.2 ? { x: x0 + W - 1.25, z: Z(uBed - 1.0), rot: -PI / 2 - along * 0.5 } : { x: x0 + W - 0.42, z: Z(uBed + 0.25), rot: -PI / 2 };
+  // wall by the bed's foot, facing the bed, and the window side stays open. In the 9 m rooms it is
+  // turned toward the bed (+u), so whoever sits in it faces the patient, not the window
+  const chair = uBed - 1.0 >= 2.2 ? { x: x0 + W - 1.25, z: Z(uBed - 1.0), rot: -PI / 2 + along * 0.5 } : { x: x0 + W - 0.42, z: Z(uBed + 0.25), rot: -PI / 2 };
   const towardRoom = win === 'n' ? 0 : PI; // yaw facing away from the window wall (sofa's back to the glass)
   const room: RoomDef = {
     id,
@@ -248,7 +249,7 @@ function buildWard2(): LevelDef {
   patientRoom(206, 67.75, 13, 4.25, 7, 's', out, { room: 'f2_room_206', side: 'e', offset: 3.6, width: 2.4 });
 
   // ── nurses' station: an open bay off the corridor at the heart of the ward ──
-  // inner faces x 57.62–63.38, z 13–16.28; the counter leaves a way in at its east end
+  // inner faces x 57.62–63.38, z 13–16.28; the counter leaves a way in at its east end (0.98 m, kept clear)
   rooms.push({
     id: 'f2_station',
     label: "Nurses' station",
@@ -280,7 +281,8 @@ function buildWard2(): LevelDef {
     { id: 'f2_st_side', kind: 'desk', room: 'f2_station', x: 57.97, z: 15.5, w: 1.2, d: 0.7, rot: PI / 2, solid: true },
     { id: 'f2_st_printer', kind: 'printer', room: 'f2_station', x: 57.95, z: 15.75, y: 0.78, rot: PI / 2 },
     { id: 'f2_st_phone', kind: 'phone', room: 'f2_station', x: 58.0, z: 15.2, y: 0.78, rot: PI / 2 },
-    { id: 'f2_st_files', kind: 'cabinet', room: 'f2_station', x: 63.15, z: 14.55, rot: -PI / 2, w: 0.9, d: 0.45, h: 1.15, solid: true },
+    // against the back wall beside the meds door (on the east wall it closed the way in round the counter's end)
+    { id: 'f2_st_files', kind: 'cabinet', room: 'f2_station', x: 61.35, z: 16.05, rot: PI, w: 0.9, d: 0.45, h: 1.15, solid: true },
     { id: 'f2_st_rub', kind: 'handRub', room: 'f2_corridor', x: 57.62, z: 13.6, y: 1.1, rot: PI / 2 },
   );
 
@@ -563,4 +565,35 @@ export function walkSecondsAny(layout: LayoutDef, from: LocationId, to: Location
   const lb0 = bank ? roomAnyLevel(layout, bank.lobbies[lb] ?? '')?.entry : undefined;
   const via = (p: Spot, q: Spot | undefined) => (q ? Math.abs(p.x - q.x) + Math.abs(p.z - q.z) : 20);
   return Math.round((via(a, la0) + via(b, lb0)) / speed + 25 + 4);
+}
+
+// ───────────────────────────── Ward 2 East's people ─────────────────────────────
+
+/**
+ * Who is on Ward 2 East, and where each is based: client/src/world/ward.ts walks and beds them,
+ * server/npc/smalltalk.ts talks for them (who they are: content/smalltalk.ts). Off the record, like
+ * the waiting room: never on the board, in the log, the score or the random stream.
+ */
+export interface WardPerson {
+  id: string;
+  role: 'nurse' | 'inpatient';
+  /** where they are based (a nurse's rounds start and end at the station; a patient is in bed) */
+  room: LocationId;
+  spot: string;
+  posture: 'sit' | 'stand' | 'lie';
+  /** under their name on the tablet */
+  title: string;
+}
+
+export const WARD_PEOPLE: readonly WardPerson[] = [
+  { id: 'ward_ana', role: 'nurse', room: 'f2_station', spot: 'desk-1', posture: 'sit', title: 'Charge nurse · Ward 2 East' },
+  { id: 'ward_theo', role: 'nurse', room: 'f2_station', spot: 'board', posture: 'stand', title: 'Nurse · Ward 2 East' },
+  { id: 'ward_pt_201', role: 'inpatient', room: 'f2_room_201', spot: 'bed', posture: 'lie', title: 'Inpatient · Room 201' },
+  { id: 'ward_pt_202', role: 'inpatient', room: 'f2_room_202', spot: 'bed', posture: 'lie', title: 'Inpatient · Room 202' },
+  { id: 'ward_pt_204', role: 'inpatient', room: 'f2_room_204', spot: 'bed', posture: 'lie', title: 'Inpatient · Room 204' },
+  { id: 'ward_pt_205', role: 'inpatient', room: 'f2_room_205', spot: 'bed', posture: 'lie', title: 'Inpatient · Room 205' },
+];
+
+export function wardPerson(id: string): WardPerson | undefined {
+  return WARD_PEOPLE.find((w) => w.id === id);
 }

@@ -8,3 +8,13 @@ Public domain and CC0 recordings, cut and normalized by scripts/assets/fetch-cro
   - Woman coughing three times, Ashe Kirk, CC0 1.0 — https://commons.wikimedia.org/wiki/File:Woman_coughing_three_times.wav
 Files: dog-bark-1.mp3, dog-bark-2.mp3, dog-bark-3.mp3, cough-m-1.mp3, cough-m-2.mp3, cough-m-3.mp3, cough-m-4.mp3, cough-f-1.mp3
 ── end waiting-room crowd ──
+
+── ambulance (res/audio/van) ──
+CC0 1.0 recordings from Freesound, cut and normalized by scripts/assets/fetch-van-audio.mjs (SHA-1 and licence checked at fetch time):
+  - Ram 5.9 cummins-startup-idle, Therancher01, CC0 1.0 — https://freesound.org/s/610771/
+  - Diesel bus pulling away, pnwheeler, CC0 1.0 — https://freesound.org/s/831721/
+  - Chrysler LHS tire squeal 03, audible-edge, CC0 1.0 — https://freesound.org/s/71738/
+  - Car_Door_Hit, mickyman5000, CC0 1.0 — https://freesound.org/s/340539/
+  - Collision, qubodup, CC0 1.0 — https://freesound.org/s/332058/
+Files: idle.mp3, pull.mp3, start.mp3, skid.mp3, bump.mp3, crash.mp3
+── end ambulance ──

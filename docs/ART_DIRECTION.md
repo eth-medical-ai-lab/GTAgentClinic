@@ -79,7 +79,7 @@ Credits and license texts ship next to the files:
 - `client/public/res/chars/LICENSE-Rocketbox.txt`
 - `client/public/res/tex/CREDITS.txt`
 - `client/public/res/audio/radio/CREDITS.txt`
-- `client/public/res/audio/CREDITS.txt` (waiting-room crowd)
+- `client/public/res/audio/CREDITS.txt` (waiting-room crowd, ambulance)
 
 Scrub colors and greyed hair are applied at load time by recoloring textures, so one base model can play several roles.
 

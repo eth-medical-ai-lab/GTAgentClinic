@@ -6,6 +6,7 @@
  *   ambience.ts  HVAC room tone per room type, outdoor air, equipment hum (vending, fridges, CT…)
  *   life.ts      phones, printers, infusion pumps, typing, nurse call, tube station, distant carts
  *   movement.ts  footsteps (player and NPCs, surface-aware) and the automatic sliding doors
+ *   van.ts       the ambulance while you drive it (world/joyride.ts): engine, tyres, siren, horn
  *   outside.ts   distant sirens (passing, or approaching until switched off), ambulance arrivals
  *   spoken.ts    overhead pages, the waiting-room TV, phone pick-ups (Kokoro TTS; needs voices on)
  *   radio.ts     the station radio: CC0 recordings, on a virtual broadcast timeline
@@ -62,6 +63,7 @@ import { Outside, type SirenKind } from './outside';
 import { Radio } from './radio';
 import { AMBIENT_GAIN, ambientLevel, onAmbientLevel, type AmbientLevel } from './settings';
 import { Spoken, type PageOptions } from './spoken';
+import { Van, type VanState } from './van';
 import { showTvItem } from '../world/screens';
 import * as S from './synth';
 import * as IS from './imagingSounds';
@@ -181,6 +183,7 @@ export class Soundscape {
   private life!: Life;
   private movement!: Movement;
   private outside!: Outside;
+  private van!: Van;
   private spoken!: Spoken;
   private radio!: Radio;
   private lastView: PlayerView | null = null;
@@ -266,6 +269,7 @@ export class Soundscape {
     this.spoken = new Spoken(eng, this.layout);
     this.life = new Life(eng, this.layout, (who, at, place) => this.answered(who, at, place));
     this.outside = new Outside(eng, this.layout);
+    this.van = new Van(eng);
     this.radio = new Radio(eng, this.layout, (text, voice, through, speed) => this.spoken.say(text, voice, null, through, { speed, gain: 1 }));
     this.started = true;
     if (this.lastView) this.setView(this.lastView);
@@ -322,6 +326,7 @@ export class Soundscape {
     this.ambience.stop();
     this.life.stop();
     this.outside.stop();
+    this.van.stop();
     this.spoken.stop();
     this.radio.stop();
     // loops restart by themselves when the sound comes back; one-shots are over
@@ -342,7 +347,7 @@ export class Soundscape {
 
   // ───────────────────────────── per frame (World.ts, ~30 Hz) ─────────────────────────────
 
-  frame(nowMs: number, listener: Listener, me: { y: number; grounded: boolean; rolling?: boolean }): void {
+  frame(nowMs: number, listener: Listener, me: { y: number; grounded: boolean; rolling?: boolean }, van: VanState | null = null): void {
     if (this.disposed || this.level === 'off' || document.hidden) return;
     if (!this.start()) return;
     const eng = this.eng!;
@@ -361,6 +366,7 @@ export class Soundscape {
     this.movement.frame(perfNow, { x: listener.x, z: listener.z, y: me.y, grounded: me.grounded, rolling: me.rolling }, each);
     if (tick % 3 === 1) this.life.frame(perfNow, this.night, !outside, each);
     if (tick % 6 === 2) this.outside.frame(perfNow, this.night, outside);
+    this.van.frame(van, this.lastFrame ? Math.min(0.2, (nowMs - this.lastFrame) / 1000) : 0.033);
     if (tick % 6 === 5) {
       this.spoken.frame(perfNow, this.night, outside);
       for (const p of this.pendingSay.splice(0)) {
@@ -579,6 +585,7 @@ export class Soundscape {
       night: this.night,
       monitors: this.started ? this.monitors.stats(performance.now() / 1000) : [],
       radio: this.started ? this.radio.stats() : null,
+      van: this.started ? this.van.stats() : null,
       doors: this.started ? this.movement.doorStates() : [],
       apiSounds: this.sounds.size,
       counts: { ...(eng?.counts ?? {}) },
@@ -604,6 +611,7 @@ export class Soundscape {
       this.life.dispose();
       this.movement.dispose();
       this.outside.dispose();
+      this.van.dispose();
       this.spoken.dispose();
       this.radio.dispose();
       for (const s of [...this.sounds]) this.drop(s);
@@ -672,6 +680,7 @@ const SOUND_NAMES: [RegExp, string][] = [
   [/^call$/, 'nurse call chime'],
   [/^tube$/, 'pneumatic tube arrival'],
   [/^reverse$/, 'vehicle reversing beeper'],
+  [/^van:/, 'the ambulance you drive'],
 ];
 
 function describeSound(name: string): string {

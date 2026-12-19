@@ -1440,6 +1440,8 @@ export class AvatarCharacter implements Character {
   act?: AmbientAct;
   /** after each animation update: procedural pose on top of the mocap (crowd.ts: holding a newspaper, typing) */
   postPose?: (av: AvatarCharacter, dt: number) => void;
+  /** up off the ground, in or on something (the ambulance's cab: cabClimb.ts): no contact shadow under the feet */
+  lifted = false;
   /** lying on the floor with someone holding the legs up (a faint) */
   legsUp = false;
   /** 0..1: how firmly someone's hands hold those legs (crowd.ts): they only rise while held */
@@ -2044,6 +2046,7 @@ export class AvatarCharacter implements Character {
     if (this.airborne > 0 || this.jump?.active) (this.jump ??= new JumpLayer(this.model, body)).update(dt, this.airborne, this.root.position.y, speed, this.current);
     // ── a phone in the hand: the grip, the thumb on the glass, the screen to the eyes or at the ear (phone.ts) ──
     this.phone?.update(dt, this.act);
+    if (this.lifted) this.shadow.visible = false;
     this.postPose?.(this, dt);
     void t;
   }

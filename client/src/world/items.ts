@@ -427,6 +427,29 @@ export const ITEM_KINDS: Record<string, ItemSpec> = {
     pickable: true,
     build: () => ITEM_KINDS.phoneMobile.build(),
   },
+  // the spare ambulance keys (joyride.ts): lying flat, the fob, a steel ring and two keys
+  carKeys: {
+    label: 'ambulance keys',
+    desc: 'A black fob, a steel ring and two worn keys. The tag says "MEDIC 7 · SPARE · DO NOT REMOVE". Someone hid them well.',
+    pickable: true,
+    build: () => {
+      const g = new THREE.Group();
+      rboxB(g, 0.034, 0.014, 0.058, 0.006, plastic('#18191b', 0.5), 0, 0, 0);
+      g.add(at(new THREE.Mesh(G.cyl(0.007, 0.007, 0.002, 12), plastic('#b3201c', 0.4)), 0, 0.0145, 0.008));
+      g.add(at(new THREE.Mesh(G.torus(0.014, 0.0016, 6, 18), metal()), 0, 0.006, 0.045, Math.PI / 2));
+      for (const [x, yaw] of [[-0.012, 0.25], [0.014, -0.35]] as const) {
+        const key = new THREE.Group();
+        key.add(at(new THREE.Mesh(G.cyl(0.011, 0.011, 0.002, 14), metal('#d9c27a', 0.3)), 0, 0, 0.0));
+        key.add(at(new THREE.Mesh(G.box(0.008, 0.002, 0.042), metal('#cfd3d6', 0.25)), 0, 0, 0.03));
+        key.position.set(x, 0.003, 0.068);
+        key.rotation.y = yaw;
+        g.add(key);
+      }
+      // a paper tag on the ring
+      g.add(at(new THREE.Mesh(G.box(0.022, 0.001, 0.04), paper()), 0.03, 0.002, 0.062, 0, 0.6, 0));
+      return g;
+    },
+  },
 };
 
 /** big things you can't carry but can look at */

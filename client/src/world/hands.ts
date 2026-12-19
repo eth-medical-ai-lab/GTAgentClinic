@@ -419,6 +419,21 @@ export class PlayerHands {
   }
 
   /**
+   * A body moved by script (cabClimb.ts): this arm there now, at the goal's weight, with none of
+   * `apply`'s easing, the fingers closed by `flex` times a cup grip. Call after the avatar's animation
+   * update, with `seated` set (so `apply` leaves the arms alone).
+   */
+  pose(side: HandSide, goal: Required<ArmGoal>, flex: number) {
+    const root = this.avatar()?.root;
+    if (!root || !this.ready()) return;
+    const arm = this.arms![side];
+    this.solve(arm, goal.target, goal.pole, goal.weight);
+    orientBone(arm.hand, goal.quat, goal.weight);
+    arm.hand.updateMatrixWorld(true);
+    this.curl(side, root, flex * goal.weight);
+  }
+
+  /**
    * For this frame only: flex the fingers by `flex` times a cup grip (negative straightens the
    * mocap's relaxed, half-open hand: flat palms for rubbing them together), the thumb by `thumb`
    * (hygiene.ts). Applied after the arm's pose.

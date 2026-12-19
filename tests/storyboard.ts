@@ -41,7 +41,9 @@ type Rig =
   /** beside an NPC (its frame: right, up, forward), looking at `look` m up, `aim` m in front of it */
   | { name: string; follow: string; off: V3; look?: number; aim?: number }
   | { name: string; around: 'head' | 'pelvis' | 'feet'; yaw: number; pitch: number; dist: number; fov?: number; up?: number }
-  | { name: string; eyes: true; look?: V3 | string };
+  | { name: string; eyes: true; look?: V3 | string }
+  /** the game's own over-the-shoulder camera, where the player left it */
+  | { name: string; game: 'third' };
 
 interface Finding {
   who: string;
@@ -961,6 +963,221 @@ const sit: Scene = {
   },
 };
 
+// ───────────────────────────── sitting on any chair (amenities.ts) ─────────────────────────────
+
+type ChairInfo = { id: string; level: number; x: number; z: number; rot: number; seatY: number; desk: boolean; rolls: boolean; solid: boolean; collider: boolean };
+type SeatInfo = { kind: string; id: string; x: number; z: number; y: number; rot: number; seatY: number; down: boolean; out: [number, number] };
+
+const chairOf = (c: Ctx, id: string) => c.ev<ChairInfo | null>(`__acWorld.amenities().seats.find((s) => s.id === '${id}') ?? null`);
+
+/** the first of these chairs nobody sits on or is walking to (E on it is offered), from where you stand */
+async function freeChair(c: Ctx, ids: string[]): Promise<string> {
+  const offered = await c.ev<string[]>(`__acWorld.amenity('targets')`);
+  const id = ids.find((x) => offered.includes(`use:seat:${x}`));
+  if (!id) throw new Error(`every chair taken of ${ids.join(', ')}`);
+  return id;
+}
+
+/**
+ * E on a chair from where you stand (you walk up to it, turn and sit back into it, as a player does),
+ * then wait till you're down. Returns the seat.
+ */
+async function sitOnChair(c: Ctx, id: string, used = false): Promise<SeatInfo> {
+  if (!used) await c.ev(`__acWorld.use('seat:${id}')`);
+  const ok = await c.until(async () => {
+    const a = await c.ev<{ seated: string | null; seat: SeatInfo | null }>('__acWorld.amenities()');
+    return a.seated === id && !!a.seat && !a.seat.down;
+  }, 15000, 100);
+  const a = await c.ev<{ seated: string | null; seat: SeatInfo | null; approach: boolean }>('__acWorld.amenities()');
+  if (!ok || !a.seat) throw new Error(`not seated on ${id}: ${JSON.stringify({ seated: a.seated, approach: a.approach, at: await c.ev('__acWorld.state()') })}`);
+  // (the sit clip settles in)
+  await c.wait(900);
+  return a.seat;
+}
+
+/**
+ * Seated on the chair: the pelvis over its seat (the hip joint 5–16 cm over the seat's top, within
+ * 8 cm of where the seat puts it), the body facing the way the chair faces, the chair no longer solid.
+ */
+async function chairChecks(c: Ctx, id: string, holding: string[] = []): Promise<Finding[]> {
+  const a = await c.ev<{ seated: string | null; seat: SeatInfo | null; held: { id: string }[] }>('__acWorld.amenities()');
+  const ch = await chairOf(c, id);
+  const pose = await c.ev<{ pelvis: V3 | null }>(`__acWorld.amenity('pose')`);
+  const body = await c.ev<{ rootYaw: number }>('__acWorld.body()');
+  const out: Finding[] = [];
+  if (a.seated !== id || !a.seat || !ch) {
+    out.push({ who: 'player', kind: 'not-seated', what: id, dist: 0, detail: `seated: ${a.seated}`, persistent: true });
+    return out;
+  }
+  const s = a.seat;
+  if (pose.pelvis) {
+    const want = [s.x + Math.sin(s.rot) * 0.02, s.z + Math.cos(s.rot) * 0.02];
+    const dxz = Math.hypot(pose.pelvis[0] - want[0], pose.pelvis[2] - want[1]);
+    const dy = pose.pelvis[1] - (s.y + s.seatY);
+    if (dxz > 0.08 || dy < 0.05 || dy > 0.16) out.push({ who: 'player', kind: 'off-seat', what: 'pelvis', dist: +Math.max(dxz, Math.abs(dy - 0.1)).toFixed(3), detail: `pelvis ${(dxz * 100).toFixed(0)} cm from the seat's place, ${(dy * 100).toFixed(1)} cm over its top (${(s.y + s.seatY).toFixed(3)} m)`, persistent: true });
+  }
+  const turn = Math.abs(Math.atan2(Math.sin(body.rootYaw - ch.rot), Math.cos(body.rootYaw - ch.rot)));
+  if (turn > 0.1) out.push({ who: 'player', kind: 'facing', what: id, dist: +turn.toFixed(3), detail: `facing ${deg(body.rootYaw).toFixed(0)}°, the chair ${deg(ch.rot).toFixed(0)}°`, persistent: true });
+  if (ch.solid) out.push({ who: 'player', kind: 'solid-seat', what: id, dist: 0, detail: 'the chair you sit in is still solid', persistent: true });
+  const lost = holding.filter((h) => !a.held.some((x) => x.id === h));
+  if (lost.length) out.push({ who: 'player', kind: 'dropped', what: lost.join(', '), dist: 0, detail: 'no longer in hand after sitting down', persistent: true });
+  return out;
+}
+
+/** up from the chair: E stands you up beside or in front of it, clear of it; the chair solid again */
+async function standFromChair(c: Ctx, id: string) {
+  await c.ev(`__acWorld.use('stand')`);
+  await c.wait(1200);
+  const ch = await chairOf(c, id);
+  const st = await c.ev<{ x: number; z: number }>('__acWorld.state()');
+  const a = await c.ev<{ seated: string | null }>('__acWorld.amenities()');
+  const d = ch ? Math.hypot(st.x - ch.x, st.z - ch.z) : 0;
+  c.note(`${id}: stood up ${d.toFixed(2)} m from the chair's middle${a.seated ? ` (still seated on ${a.seated})` : ''}; the chair ${ch?.collider ? (ch.solid ? 'solid again' : 'NOT solid again') : 'has no collider'}`);
+  if (!ch || a.seated || d < 0.5 || (ch.collider && !ch.solid)) throw new Error(`standing up from ${id}: ${JSON.stringify({ seated: a.seated, d, ch })}`);
+}
+
+const sitChairs: Scene = {
+  id: 'sit-chairs',
+  title: 'Sitting on chairs: by the lobby plant, the waiting room, the stations, a visitor’s chair',
+  about: 'E on an ordinary chair walks you up to it, turns you and sits you back into it, facing the way it faces (a desk chair: its desk), holding what you held (from the station on, a phone). A waiting-room chair, a desk chair at each floor’s nurses’ station (downstairs it rolls), Floor 2’s lobby chair by the plant and room 201’s visitor’s chair, each from two angles beside the body, the game’s own over-the-shoulder camera (also after switching back from first person) and the eyes; then the staff lounge’s café chair, and a check that the CT console’s chair is taken while the radiographer sits in it. Look for: hips on the seat (not in it, not above it), the back against the backrest, both feet on the floor, no thigh or hand through an armrest, a desk or the next chair; standing up beside or in front of the chair, never inside it.',
+  map: 'orientation',
+  seed: 9,
+  region: { x: 55.45, z: 6.3, r: 1.2, y: 3 },
+  // (the whole body, the feet on the floor too)
+  rigs: [
+    { name: 'side-r', around: 'pelvis', yaw: 90, pitch: 8, dist: 1.9, fov: 52, up: 0.02 },
+    { name: 'side-l', around: 'pelvis', yaw: -90, pitch: 8, dist: 1.9, fov: 52, up: 0.02 },
+    { name: 'front-r', around: 'pelvis', yaw: 35, pitch: 12, dist: 2.1, fov: 52, up: 0.02 },
+    { name: 'front-l', around: 'pelvis', yaw: -35, pitch: 12, dist: 2.1, fov: 52, up: 0.02 },
+    { name: 'behind', around: 'pelvis', yaw: 150, pitch: 24, dist: 2.0, fov: 55, up: 0.1 },
+    { name: 'third', game: 'third' },
+    { name: 'eyes', eyes: true },
+  ],
+  async run(c) {
+    await c.cam('third');
+    // ── a waiting-room chair (the front row faces the back row; the crowd sits where it sits) ──
+    await c.tp(3.4, 19.55, 180, -12);
+    await c.wait(1500);
+    const wait = await freeChair(c, [2, 3, 1, 4, 0, 5].flatMap((i) => [`w_chair_a${i}`, `w_chair_b${i}`]));
+    const w = (await chairOf(c, wait))!;
+    // a step and a half in front of it, facing it
+    await c.tp(w.x + Math.sin(w.rot) * 1.4, w.z + Math.cos(w.rot) * 1.4, deg(w.rot) + 180, -14);
+    await c.wait(600);
+    await sitOnChair(c, wait);
+    await c.shoot(`waiting-room chair (${wait}): seated`, { rigs: ['front-r', 'front-l', 'third', 'eyes'], region: { x: w.x, z: w.z, r: 0.9 }, checks: () => chairChecks(c, wait) });
+    await standFromChair(c, wait);
+
+    // ── a nurses'-station desk chair (it rolls: workstationChairs.ts), facing its counter; from here on
+    // the station's mobile phone in your hand (it stays there while you sit) ──
+    const phone = await c.ev<{ id: string; x: number; y: number; z: number } | undefined>("__acWorld.listItems().find(i => i.kind === 'phoneMobile' && Math.abs(i.z - 12.25) < 0.2)");
+    if (phone) {
+      await c.cam('first');
+      await c.tp(phone.x, phone.z + 1.0, 180, -30);
+      await c.wait(400);
+      const { camY } = await c.ev<{ camY: number }>('__acWorld.state()');
+      await c.ev(`__acWorld.look(0, ${deg(Math.atan2(phone.y - camY, 1))})`);
+      if (await c.until(() => c.ev<boolean>(`__acWorld.focus()?.label === 'Pick up mobile phone'`), 3000)) await c.page.keyboard.press('KeyE');
+      await c.wait(800);
+      await c.cam('third');
+    }
+    const holding = (await c.ev<{ id: string }[]>('__acWorld.amenities().held')).map((h) => h.id);
+    c.note(`held while sitting from the station on: ${holding.join(', ') || 'nothing'}`);
+    await c.tp(21.2, 11.0, 90, -10);
+    await c.wait(1200);
+    const desk = await freeChair(c, ['st_chair_3', 'st_chair_2', 'st_chair_4', 'st_chair_1']);
+    const d = (await chairOf(c, desk))!;
+    await c.tp(d.x + 0.95, 11.05, -90, -10);
+    await c.wait(600);
+    await sitOnChair(c, desk);
+    await c.shoot(`station desk chair (${desk}): seated`, { rigs: ['side-r', 'side-l', 'behind', 'third', 'eyes'], region: { x: d.x, z: d.z, r: 0.9 }, checks: () => chairChecks(c, desk, holding) });
+    // (back from the eyes to over the shoulder while seated: at a desk the camera looks past you at it)
+    await c.wait(500);
+    await c.shoot(`station desk chair (${desk}): over the shoulder after first person`, { rigs: ['third'], region: { x: d.x, z: d.z, r: 0.9 } });
+    await standFromChair(c, desk);
+    await c.shoot(`station desk chair (${desk}): stood up beside it`, { rigs: ['behind'], region: { x: d.x, z: d.z, r: 0.9 } });
+
+    // ── Floor 2: the lobby chair by the plant ──
+    await c.ev('__acWorld.teleportY(54.2, 6.3, 3, 90, -12)');
+    await c.page.waitForFunction('__acWorld.floors().level === 1');
+    await c.wait(1200);
+    const lob = (await chairOf(c, 'f2_lob_bench_2'))!;
+    await c.ev(`__acWorld.use('seat:f2_lob_bench_2')`);
+    // (filmed as it turns and sits back: one camera, a third of the way down)
+    await c.until(async () => !!(await c.ev<{ seat: SeatInfo | null }>('__acWorld.amenities()')).seat?.down, 6000, 40);
+    await c.wait(250);
+    await c.shoot('lobby chair by the plant: sitting down', { rigs: ['front-l'], region: { x: lob.x, z: lob.z, r: 0.9, y: 3 } });
+    await sitOnChair(c, 'f2_lob_bench_2', true);
+    await c.shoot('lobby chair by the plant: seated', { rigs: ['front-l', 'front-r', 'third', 'eyes'], region: { x: lob.x, z: lob.z, r: 0.9, y: 3 }, checks: () => chairChecks(c, 'f2_lob_bench_2', holding) });
+    // (back from the eyes to over the shoulder while seated: the camera comes round to your front)
+    await c.wait(500);
+    await c.shoot('lobby chair by the plant: over the shoulder after first person', { rigs: ['third'], region: { x: lob.x, z: lob.z, r: 0.9, y: 3 } });
+    await standFromChair(c, 'f2_lob_bench_2');
+    await c.shoot('lobby chair by the plant: stood up', { rigs: ['front-l'], region: { x: lob.x, z: lob.z, r: 0.9, y: 3 } });
+
+    // ── Floor 2's nurses' station: a desk chair at the counter's work surface (knees under it) ──
+    await c.ev('__acWorld.teleportY(61.0, 15.4, 3, -90, -12)');
+    await c.wait(1200);
+    const f2desk = await freeChair(c, ['f2_st_desk_chair_2', 'f2_st_desk_chair_3']);
+    const fd = (await chairOf(c, f2desk))!;
+    await sitOnChair(c, f2desk);
+    await c.shoot(`Floor 2 station desk chair (${f2desk}): seated`, { rigs: ['side-r', 'side-l', 'eyes'], region: { x: fd.x, z: fd.z, r: 0.9, y: 3 }, checks: () => chairChecks(c, f2desk, holding) });
+    await standFromChair(c, f2desk);
+
+    // ── room 201's visitor's chair, beside the patient's bed ──
+    // (from the window side: in front of it is the bed)
+    const vis = (await chairOf(c, 'f2_room_201_chair'))!;
+    await c.ev(`__acWorld.teleportY(58.1, 1.45, 3, ${deg(Math.atan2(vis.x - 58.1, vis.z - 1.45))}, -14)`);
+    await c.wait(1200);
+    await sitOnChair(c, 'f2_room_201_chair');
+    await c.shoot('room 201 visitor’s chair: seated', { rigs: ['front-r', 'front-l', 'side-r', 'third', 'eyes'], region: { x: vis.x, z: vis.z, r: 0.9, y: 3 }, checks: () => chairChecks(c, 'f2_room_201_chair', holding) });
+    await standFromChair(c, 'f2_room_201_chair');
+    await c.shoot('room 201 visitor’s chair: stood up', { rigs: ['side-r'], region: { x: vis.x, z: vis.z, r: 0.9, y: 3 } });
+
+    // ── the staff lounge's café chair, at its table: what you hold goes on the table, and comes back
+    // to your hands when you stand (upstairs, all of it: nothing up here can be picked up again) ──
+    await c.ev('__acWorld.teleportY(50.6, 16.9, 3, 0, -14)');
+    await c.wait(1200);
+    await c.ev(`__acWorld.use('sit:f2_lng_chair_1')`);
+    await c.wait(1500);
+    await c.shoot('staff lounge café chair: seated at its table', { rigs: ['side-r', 'side-l', 'eyes'], region: { x: 50.6, z: 17.9, r: 0.9, y: 3 } });
+    await c.ev(`__acWorld.use('stand')`);
+    await c.wait(1000);
+    const back = (await c.ev<{ id: string }[]>('__acWorld.amenities().held')).map((h) => h.id);
+    c.note(`staff lounge café chair: stood up holding ${back.join(', ') || 'nothing'}`);
+    if (holding.some((h) => !back.includes(h))) throw new Error(`left on the lounge table: ${holding.filter((h) => !back.includes(h)).join(', ')}`);
+
+    // ── the CT console's chair: taken while the radiographer sits in it (imagingLife.ts) ──
+    await c.ev('__acWorld.teleportY(39.2, 3.2, 0, -90, -10)');
+    await c.page.waitForFunction('__acWorld.floors().level === 0');
+    await c.wait(1500);
+    const offered = await c.ev<string[]>(`__acWorld.amenity('targets')`);
+    const techs = await c.ev<{ id: string; x: number; z: number; posture: string }[]>('__acWorld.imaging().techs');
+    const ctc = (await chairOf(c, 'ct_console_chair'))!;
+    const tech = techs.find((t) => Math.hypot(t.x - ctc.x, t.z - ctc.z) < 0.4);
+    c.note(`CT console chair: ${tech ? `${tech.id} (${tech.posture}) in it` : 'nobody in it'}; E on it ${offered.includes('use:seat:ct_console_chair') ? 'offered' : 'not offered'}`);
+    if (tech && offered.includes('use:seat:ct_console_chair')) throw new Error('the CT console chair is offered while the radiographer sits in it');
+
+    // ── a save keeps the seat: saved while you sit in a waiting-room chair, then loaded (a new world
+    // from the slot): in the same chair, the chair not solid, what you held still in hand ──
+    await c.tp(3.4, 19.55, 180, -12);
+    await c.wait(1200);
+    const again = await freeChair(c, [2, 3, 1, 4, 0, 5].flatMap((i) => [`w_chair_a${i}`, `w_chair_b${i}`]));
+    const w2 = (await chairOf(c, again))!;
+    await c.tp(w2.x + Math.sin(w2.rot) * 1.4, w2.z + Math.cos(w2.rot) * 1.4, deg(w2.rot) + 180, -14);
+    await c.wait(600);
+    await sitOnChair(c, again);
+    const sessionId = await c.ev<string>('__ac.store.get().view.sessionId');
+    await c.ev(`__ac.client.saveSlot(1, 'Seated', null)`);
+    if (!(await c.until(() => c.ev<boolean>("__ac.store.get().lastSave?.name === 'Seated'"), 8000))) throw new Error('the save was not written');
+    await c.ev('__ac.client.loadSlot(1)');
+    if (!(await c.until(() => c.ev<boolean>(`!!__ac.store.get().view && __ac.store.get().view.sessionId !== '${sessionId}'`), 8000))) throw new Error('the save was not loaded');
+    await c.page.waitForSelector('.loading-screen.done', { timeout: 120000 });
+    await c.wait(2500);
+    await c.shoot(`waiting-room chair (${again}): seated again after loading a save`, { rigs: ['front-l', 'third'], region: { x: w2.x, z: w2.z, r: 0.9 }, checks: () => chairChecks(c, again, holding) });
+    await standFromChair(c, again);
+  },
+};
+
 const curtain: Scene = {
   id: 'curtain',
   title: 'Curtains: pulled by the player, then by a nurse',
@@ -1718,6 +1935,609 @@ const waitingCollision: Scene = {
   },
 };
 
+// ───────────────────────────── closing a cupboard door (cabinets.ts) ─────────────────────────────
+
+type CabPartDbg = { key: string; kind: string; goal: number; open: number; label: string; handle: V3; box: number[] };
+type CloseRec = { frames: number; inside: number; behind: number; worst: number; touch: number; where?: string; sweep: number; body: number; bodyWorst: number; bodyWhere?: string; letGo?: number; spare?: number; stand?: [number, number, string] };
+/** in the opening: this far in front of the door (m, the body's middle), where you stand to take something off a shelf */
+const IN_OPENING = 0.42;
+type CabUnitDbg = { id: string; role: string; level: number; center: V3; front: V3; parts: CabPartDbg[] };
+
+/** a cupboard door to close: where it is, and where to stand (in front of it, as you would after opening it) */
+const CAB_CLOSE: { name: string; unit: string; part: (u: CabUnitDbg) => CabPartDbg | undefined; y: number }[] = [
+  // room 201's (doors to the north), its left door; the staff lounge's lockers (the one you may open: 13, yours); Resus 3's supply cabinet
+  { name: 'wardrobe', unit: 'f2_room_201_wardrobe', part: (u) => u.parts.find((p) => p.kind === 'door'), y: 3 },
+  { name: 'locker', unit: 'f2_lng_lockers', part: (u) => u.parts.find((p) => p.kind === 'door' && !/someone's own/.test(p.label)), y: 3 },
+  { name: 'supply', unit: 'resus_cab', part: (u) => u.parts.find((p) => p.key === 'cab:resus_cab:1'), y: 0 },
+];
+
+const cabinetClose: Scene = {
+  id: 'cabinet-close',
+  title: 'Closing a cupboard door: clear of its swing, the hand on its outer face',
+  about: 'E on an open cupboard door (a patient’s wardrobe, your staff locker, a resus supply cabinet), from where you stood to open it, and from in the opening (where you stand to take something off a shelf, inside the leaf’s swing): first a step clear of its swing, then the hand on it. Swung out past you, the hand takes its free edge; once its outer face turns to you, the handle (third person, once the wrist itself is in front of the face), and it lets go about 30° short of shut, or sooner once the door swings on out of reach. Look for: the leaf never passing through the body, legs or arms; the hand round the edge or on the outer face all the way (never reaching through the leaf to the handle on its far side), letting go before the door shuts, and nothing of the hand behind the closed door. The run measures over every frame of each close the hand against the door (none through the leaf, none behind it near shut) and the leaf against the body’s skin (no point of it inside the leaf or passed by it), and that the door shuts.',
+  region: { x: 59.3, z: 5.6, r: 1.2, y: 3 },
+  rigs: [
+    { name: 'eyes', eyes: true },
+    { name: 'over', around: 'head', yaw: 150, pitch: 28, dist: 1.15, fov: 50, up: 0.1 },
+    // the game's own over-the-shoulder camera, as the player sees it
+    { name: 'third', game: 'third' },
+    // high over the space in front of the door being closed (placed for each door in run): the leaf's arc and the body beside it
+    { name: 'top', pos: [0, 0, 0], at: [0, 0, 0] },
+    // a side view of each door (one rig per cupboard)
+    { name: 'wardrobe-side', pos: [57.75, 4.85, 4.45], at: [59.0, 3.95, 5.75] },
+    { name: 'locker-side', pos: [51.0, 4.75, 15.0], at: [49.7, 3.95, 13.7] },
+    { name: 'supply-side', pos: [29.6, 1.8, 6.1], at: [31.1, 1.0, 4.75] },
+  ],
+  async run(c) {
+    const units = await c.ev<CabUnitDbg[]>('__acWorld.cabinets().units');
+    const bad: string[] = [];
+    for (const spec of CAB_CLOSE) {
+      const u = units.find((x) => x.id === spec.unit);
+      const p = u && spec.part(u);
+      if (!u || !p) throw new Error(`no ${spec.name} door to close`);
+      const fx = u.front[0];
+      const fz = u.front[2];
+      const yaw = deg(Math.atan2(-fx, -fz));
+      // in the opening: in front of the middle of the door (its box runs back into the unit; the handle is on its front)
+      const mid = [(p.box[0] + p.box[3]) / 2, (p.box[2] + p.box[5]) / 2];
+      const out = (p.handle[0] - mid[0]) * fx + (p.handle[2] - mid[1]) * fz + IN_OPENING;
+      const top = cabinetClose.rigs.find((r) => r.name === 'top') as { pos: V3; at: V3 };
+      top.pos = [mid[0] + fx * 1.5, spec.y + 2.9, mid[1] + fz * 1.5];
+      top.at = [mid[0] + fx * (out - 0.1), spec.y + 0.6, mid[1] + fz * (out - 0.1)];
+      // E opens it (a step out of its swing first), E again closes it from where you are, or from in the opening
+      const cycle = async (mode: 'first' | 'third', inOpening: boolean) => {
+        await c.ev(`__acWorld.cabinetOp('snap', ${JSON.stringify({ key: p.key, open: 0 })})`);
+        await c.ev(`__acWorld.cabinetOp('hold', true)`);
+        await c.ev(`__acWorld.teleportY(${p.handle[0] + fx * 0.75}, ${p.handle[2] + fz * 0.75}, ${spec.y}, ${yaw}, -8)`);
+        await c.cam(mode);
+        await c.wait(500);
+        await c.ev(`__acWorld.useCabinet('${p.key}')`);
+        const opened = await c.until(async () => (await c.ev<{ active: boolean }>('__acWorld.gesture()')).active === false && (await c.ev<number>(`__acWorld.cabinets().units.flatMap((u) => u.parts).find((p) => p.key === '${p.key}').open`)) > 0.999, 6000);
+        if (!opened) throw new Error(`the ${spec.name} door did not open`);
+        // (your own locker shows what is in it: put the panel away)
+        const panel = c.page.getByRole('dialog', { name: 'My locker' });
+        if (await panel.isVisible()) await panel.getByRole('button', { name: 'Close' }).dispatchEvent('click');
+        if (inOpening) await c.ev(`__acWorld.teleportY(${mid[0] + fx * out}, ${mid[1] + fz * out}, ${spec.y}, ${yaw}, -8)`);
+        await c.wait(300);
+        await c.ev(`__acWorld.cabinetOp('closeAudit', null)`);
+        const from = await c.ev<{ x: number; z: number }>('__acWorld.state()');
+        await c.ev(`__acWorld.useCabinet('${p.key}')`);
+        // (after any step clear of its swing: the hand has hold of it and it starts to swing)
+        if (!await c.until(async () => {
+          const g = await c.ev<{ active: boolean; pressed?: boolean }>('__acWorld.gesture()');
+          return g.active && !!g.pressed;
+        }, 5000, 15)) throw new Error(`the hand never took the ${spec.name} door`);
+        const to = await c.ev<{ x: number; z: number }>('__acWorld.state()');
+        return Math.hypot(to.x - from.x, to.z - from.z);
+      };
+      const beats: [number, string][] = [[0, 'hand on the handle, door swinging shut'], [160, 'letting go'], [420, 'hand back, door nearly shut'], [1100, 'shut']];
+      const fromInside: [number, string][] = [[0, 'hand on it'], [260, 'swinging shut'], [1100, 'shut']];
+      const runs: { inOpening: boolean; rigs: string[]; beats: [number, string][] }[] = [
+        { inOpening: false, rigs: ['eyes', `${spec.name}-side`, 'over'], beats },
+        { inOpening: true, rigs: ['third', 'top', `${spec.name}-side`, 'eyes'], beats: fromInside },
+      ];
+      for (const run of runs) {
+        for (const rig of run.rigs) {
+          for (const [ms, label] of run.beats) {
+            const name = run.inOpening ? `${spec.name}, from the opening` : spec.name;
+            const stepped = await cycle(rig === 'eyes' ? 'first' : 'third', run.inOpening);
+            await c.wait(ms);
+            await c.shoot(`${name}: ${label}`, { rigs: [rig], region: { x: u.center[0], z: u.center[2], r: 1.2, y: spec.y } });
+            // (shut, not stopped short against you: a closing door stops at a body in its way)
+            const shut = await c.until(async () => (await c.ev<number>(`__acWorld.cabinets().units.flatMap((u) => u.parts).find((p) => p.key === '${p.key}').open`)) < 0.001, 3000);
+            if (!shut) bad.push(`not shut: ${name}/${rig}/${label}`);
+            const a = await c.ev<CloseRec | null>(`__acWorld.cabinetOp('closeAudit')`);
+            const hand = !!a && a.frames > 10 && a.inside === 0 && a.behind === 0;
+            const body = !!a && a.sweep > 10 && a.body === 0;
+            c.note(`${hand && body && shut ? '✓' : '✗'} ${name} (${rig}, ${label}): ${shut ? '' : 'NOT SHUT 3 s on; '}${stepped > 0.02 ? `a ${(stepped * 100).toFixed(0)} cm step first; ` : ''}${a ? `${a.frames} frames of the hand out, ${a.inside} with the leaf through the hand, ${a.behind} behind the door near shut, deepest ${(a.worst * 100).toFixed(1)} cm${a.where ? ` (${a.where})` : ''}; fingertips at most ${(a.touch * 100).toFixed(1)} cm into it${a.stand ? `; took it with the ${a.stand[2]} hand standing ${a.stand[0].toFixed(2)} m along it, ${a.stand[1].toFixed(2)} m out of its face, ${((a.spare ?? 0) * 100).toFixed(0)} cm of reach to spare` : ''}${a.letGo !== undefined ? `; let go at ${a.letGo}°, out of reach` : ''}. Body: ${a.body} of ${a.sweep} frames of the swing with the leaf in it, deepest ${(a.bodyWorst * 100).toFixed(1)} cm${a.bodyWhere ? ` (${a.bodyWhere})` : ''}` : 'no audit'}`);
+            if (!hand) bad.push(`hand: ${name}/${rig}/${label}`);
+            if (!body) bad.push(`body: ${name}/${rig}/${label}`);
+          }
+        }
+      }
+    }
+    await c.ev(`__acWorld.cabinetOp('hold', false)`);
+    if (bad.length) throw new Error(`a door went through the hand or the body as it closed, or did not shut: ${bad.join(', ')}`);
+  },
+};
+
+/** the inner faces of Stair 1's walls (shared/layout.ts) and the waiting room's north wall seen from the hub */
+const STAIR_CORE = { x0: 48.12, x1: 50.88, z0: 0.12, z1: 8.88 };
+const WAITING_N = 15.0;
+
+const cameraWalls: Scene = {
+  id: 'camera-walls',
+  title: 'The camera never sees through a wall',
+  about:
+    'Walking down Stair 1 hugging its west wall (the X-ray room behind it), and reversing the corridor wheelchair into the waiting room’s north wall, in first and third person. Look for: no X-ray room or waiting room in any frame, no cutaway popping on, the over-the-shoulder camera pulled in on the player’s side of the wall. The scene also measures the camera every frame of each move: its near plane must stay on the player’s side of the wall.',
+  map: 'night_shift',
+  region: { x: 48.7, z: 2.6, r: 1.4 },
+  rigs: [
+    { name: 'eyes', eyes: true },
+    { name: 'third', game: 'third' },
+    { name: 'core', pos: [50.7, 3.6, 8.6], at: [48.6, 1.0, 2.6] },
+    { name: 'hub', pos: [9.6, 1.9, 11.4], at: [7.5, 0.6, 14.4] },
+  ],
+  async run(c) {
+    await c.ev(`__ac.client.act({ type: 'wait', minutes: 2 })`);
+    type St = { x: number; z: number; y: number; cam: V3; near: number; cutaway: boolean };
+    const state = () => c.ev<St>('__acWorld.state()');
+    // the near plane's corners: how close the camera may come to a wall (16:9, vertical fov 72°)
+    const t = Math.tan((72 / 2) * (Math.PI / 180));
+    const reach = (near: number) => near * Math.hypot(1, t, t * (W / H));
+    const bad: string[] = [];
+    /** hold keys for ms, checking the camera every few frames; `gap` = the camera's distance inside the allowed space */
+    const move = async (what: string, keys: string[], ms: number, gap: (s: St) => number) => {
+      for (const k of keys) await c.page.keyboard.down(k);
+      let worst = Infinity;
+      let at: St | null = null;
+      const t0 = Date.now();
+      try {
+        while (Date.now() - t0 < ms) {
+          const s = await state();
+          const g = gap(s) - reach(s.near);
+          if (g < worst) {
+            worst = g;
+            at = s;
+          }
+          if (s.cutaway) bad.push(`${what}: the cutaway came on at ${s.x.toFixed(2)}, ${s.z.toFixed(2)}`);
+          await c.wait(30);
+        }
+      } finally {
+        for (const k of keys) await c.page.keyboard.up(k);
+      }
+      if (worst < 0 && at) bad.push(`${what}: the near plane ${(-worst * 100).toFixed(0)} cm through the wall (camera ${at.cam.map((v) => v.toFixed(2)).join(', ')}, player ${at.x.toFixed(2)}, ${at.y.toFixed(2)}, ${at.z.toFixed(2)})`);
+      c.note(`${what}: closest near-plane clearance ${(worst * 100).toFixed(0)} cm`);
+    };
+    const inCore = (s: St) => Math.min(s.cam[0] - STAIR_CORE.x0, STAIR_CORE.x1 - s.cam[0], s.cam[2] - STAIR_CORE.z0, STAIR_CORE.z1 - s.cam[2]);
+    const stairs = { x: 48.7, z: 2.6, r: 1.4 };
+
+    // ── Stair 1, flight 1 (down south along the west wall, the X-ray room behind it) ──
+    for (const mode of ['first', 'third'] as const) {
+      // facing down the flight, sidestepping into the wall (D is west when facing south)
+      await c.cam(mode);
+      await c.ev('__acWorld.teleportY(48.5, 1.0, 1.5, 0, -18)');
+      await c.wait(1200);
+      for (const [i, ms] of [[1, 450], [2, 500], [3, 700]] as const) {
+        await move(`${mode}: flight 1, facing down, against the wall (${i})`, ['KeyW', 'KeyD'], ms, inCore);
+        await c.wait(120);
+        if (mode === 'third') await c.shoot(`flight 1 down, against the west wall (${i})`, { rigs: ['eyes', 'third', 'core'], region: stairs });
+      }
+      // turned to the wall, stepping down sideways (A is south when facing west)
+      await c.ev('__acWorld.teleportY(48.5, 1.2, 1.5, -90, -10)');
+      await c.wait(1200);
+      for (const [i, ms] of [[1, 700], [2, 900]] as const) {
+        await move(`${mode}: flight 1, face to the wall (${i})`, ['KeyW', 'KeyA'], ms, inCore);
+        await c.wait(120);
+        if (mode === 'third') await c.shoot(`flight 1 sideways, face to the wall (${i})`, { rigs: ['eyes', 'third', 'core'], region: stairs });
+      }
+      // ── flight 2, from its top step (down north along the east wall: the lobby behind it; the landing's fire door is just south) ──
+      await c.ev('__acWorld.teleportY(50.3, 3.85, 3.0, 180, -18)');
+      await c.wait(1200);
+      await move(`${mode}: flight 2, facing down, against the east wall`, ['KeyW', 'KeyD'], 1200, inCore);
+      await c.wait(120);
+      if (mode === 'third') await c.shoot('flight 2 down, against the east wall', { rigs: ['eyes', 'third', 'core'], region: { x: 50.2, z: 2.6, r: 1.4 } });
+    }
+
+    // ── the corridor wheelchair, reversed into the waiting room's north wall ──
+    await c.cam('first');
+    await c.tp(8.6, 12.85, 0, -35);
+    await c.wait(2500);
+    await c.page.keyboard.press('KeyE');
+    if (!(await c.until(async () => (await c.ev<{ state: string }>('__acWorld.wheelchair()')).state === 'riding', 8000, 100))) throw new Error('could not get into the wheelchair');
+    const toWall = (s: St) => WAITING_N - s.cam[2];
+    const chairAt = { x: 7.5, z: 14.0, r: 1.4 };
+    for (const mode of ['first', 'third'] as const) {
+      await c.cam(mode);
+      // facing north (the hub), the wall behind: look ahead, back at the wall, along it (the right shoulder
+      // to it), and reversing at a slant
+      for (const [look, heading] of [[0, 180], [180, 180], [-90, 180], [0, 150]] as const) {
+        await c.ev(`__acWorld.wheelchairTo(7.5, 13.4, ${heading})`);
+        await c.ev(`__acWorld.look(${look + heading - 180}, -12)`);
+        await c.wait(900);
+        const view = look === 0 ? 'looking ahead' : look === 180 ? 'looking back' : 'looking along the wall';
+        const what = `${mode}: wheelchair reversing into the wall (heading ${heading}°, ${view})`;
+        await move(what, ['KeyS'], 1800, toWall);
+        await c.wait(150);
+        if (mode === 'third') await c.shoot(`wheelchair against the wall (heading ${heading}°, ${view})`, { rigs: ['eyes', 'third', 'hub'], region: chairAt });
+      }
+    }
+    await c.ev(`__acWorld.use('stand')`);
+    await c.wait(1500);
+    if (bad.length) throw new Error(`the camera saw through a wall:\n  ${bad.join('\n  ')}`);
+  },
+};
+
+// ───────────────────────────── Stair 1's fire door on Floor 2 (floors.ts) ─────────────────────────────
+
+const fireDoorLeaf: Scene = {
+  id: 'fire-door',
+  title: 'Stair 1’s fire door: the open leaf is solid',
+  about: 'Floor 2’s red stair door swings out into the lobby as you come at it. Open, its leaf stands out from the wall: walking into it stops you short of it (from its face and from behind it), it waits while you stand in its swing, and you walk round it. It still lets you through both ways, swinging open onto you doesn’t trap you, and a click route between the stairs and the lobby goes round it. Look for: the body stopped a hand short of the leaf, not in it; the leaf square to the wall, not through anything.',
+  region: { x: 51.7, z: 4.5, r: 1.3, y: 3 },
+  rigs: [
+    { name: 'lobby', pos: [53.9, 4.95, 6.6], at: [51.6, 3.85, 4.3] },
+    { name: 'north', pos: [53.4, 4.95, 2.0], at: [51.6, 3.85, 4.4] },
+    { name: 'eyes', eyes: true },
+    // shut, from the stair core: coming up flight 2 (below it, looking up at its head) and from the landing
+    { name: 'latch', pos: [50.55, 3.75, 3.9], at: [51.1, 3.35, 5.12] },
+    { name: 'head', pos: [50.5, 4.4, 3.6], at: [51.1, 5.2, 4.3] },
+    { name: 'eyesDoor', eyes: true, look: [51.05, 4.6, 4.57] },
+  ],
+  async run(c) {
+    type St = { x: number; z: number; y: number };
+    const st = () => c.ev<St>('__acWorld.state()');
+    const door = async () => (await c.ev<{ fireDoor: number | null }>('__acWorld.floors()')).fireDoor ?? 0;
+
+    const hold = async (key: string, ms: number, each?: (s: St) => void) => {
+      await c.page.keyboard.down(key);
+      try {
+        const t0 = Date.now();
+        while (Date.now() - t0 < ms) {
+          await c.wait(50);
+          each?.(await st());
+        }
+      } finally {
+        await c.page.keyboard.up(key);
+      }
+    };
+    const fail = (what: string, s: unknown) => {
+      throw new Error(`${what}: ${JSON.stringify(s)}`);
+    };
+    // shut, seen from the stairs before you come up to it: no light round the leaf (it used to stop
+    // short of the frame's head and hinge jamb, and the lobby showed through the slits)
+    await c.cam('first');
+    await c.ev('__acWorld.teleportY(50.25, 2.5, 2.1, 20, 14)');
+    await c.wait(800);
+    if ((await door()) > 0.01) fail('the door opened for someone on the stairs', { door: await door() });
+    // (this low on the stairs Floor 2 is hidden, the lobby wall's frame with it: only the door's own stop seals it)
+    const low = await c.ev<{ level: number }>('__acWorld.floors()');
+    if (low.level !== 0) fail('expected Floor 2 hidden from the lower stairs', low);
+    c.note('from flight 2, Floor 2 (and the lobby wall round the door) is hidden: the leaf closes against the door’s own stop');
+    await c.shoot('Shut, from flight 2', { rigs: ['eyesDoor', 'latch', 'head'] });
+    await c.ev('__acWorld.teleportY(49.85, 4.0, 3, 60, 4)');
+    await c.wait(500);
+    await c.shoot('Shut, from the landing', { rigs: ['eyesDoor'] });
+
+    await c.ev('__acWorld.teleportY(53.4, 4.57, 3, -90, -6)');
+    await c.page.waitForFunction('__acWorld.floors().level === 1');
+    await c.wait(600);
+    await c.shoot('Shut', { rigs: ['lobby', 'north'] });
+
+    // at the door from the lobby: it is open by the time you get to it; stop short of the doorway, in its swing
+    let swung = 0;
+    await hold('KeyW', 450, () => undefined);
+    await c.until(async () => (swung = await door()) >= 1.49, 1500, 40);
+    if (swung < 1.49) fail('the door did not open as you came at it', { swung });
+    // north, into the leaf's face: stopped a body's radius short of it (its push bar, z ≈ 4.21 here)
+    await c.ev('__acWorld.teleportY(51.85, 4.75, 3, 180, -10)');
+    let minZ = 9;
+    await hold('KeyW', 900, (s) => (minZ = Math.min(minZ, s.z)));
+    if (minZ < 4.45) fail('walked into the open leaf (from its face)', { minZ });
+    if ((await door()) < 1.4) fail('the door shut on you standing in its swing', { door: await door() });
+    c.note(`walking north into the open leaf's face: stopped at z ${minZ.toFixed(2)} (its push bar there at z ≈ 4.21); the door waited (${(await door()).toFixed(2)} rad)`);
+    await c.shoot('Open: stopped against its face', { rigs: ['lobby', 'north', 'eyes'] });
+
+    // from behind it (the lobby's north side; out of its swing it starts to close 0.3 s later, away
+    // from you): stopped short of its back (its push bar, z ≈ 4.02 here) while it is still open
+    await c.ev('__acWorld.teleportY(51.85, 3.45, 3, 0, -10)');
+    let maxZ = 0;
+    await c.page.keyboard.down('KeyW');
+    try {
+      for (let i = 0; i < 12; i++) {
+        const [s, a] = await Promise.all([st(), door()]);
+        if (a < 1.45) break;
+        maxZ = Math.max(maxZ, s.z);
+        await c.wait(20);
+      }
+    } finally {
+      await c.page.keyboard.up('KeyW');
+    }
+    if (maxZ > 3.74 || maxZ < 3.5) fail('walked into the open leaf (from behind it)', { maxZ });
+    c.note(`walking south into its back: stopped at z ${maxZ.toFixed(2)} (its push bar there at z ≈ 4.02)`);
+
+    // round its tip: east along the leaf, then south past its end and back west to the doorway
+    await c.until(async () => (await door()) < 0.05, 4000);
+    await c.ev('__acWorld.teleportY(53.4, 4.57, 3, -90, -6)');
+    await hold('KeyW', 500);
+    await c.until(async () => (await door()) >= 1.49, 1500, 40);
+    await c.ev('__acWorld.teleportY(52.75, 3.6, 3, 180, -6)');
+    await c.wait(150);
+    await c.shoot('Open, from the lobby', { rigs: ['lobby', 'north'] });
+
+    // through it both ways (the keys), and swinging open onto you in its swing doesn't stop you
+    await c.until(async () => (await door()) < 0.05, 4000);
+    await c.ev('__acWorld.teleportY(51.55, 4.6, 3, -90, -6)');
+    await c.wait(300);
+    let inX = Infinity;
+    await hold('KeyW', 1300, (s) => (inX = Math.min(inX, s.x)));
+    if (inX > 50.6) fail('stood in its swing, then walked at it: did not get through', { inX });
+    await c.ev('__acWorld.teleportY(50.0, 4.57, 3, 90, -6)');
+    await c.wait(300);
+    let outX = 0;
+    await hold('KeyW', 1500, (s) => (outX = Math.max(outX, s.x)));
+    if (outX < 52.3) fail('stair → lobby through the door', { outX });
+    c.note(`through it: from its swing into the core (x ${inX.toFixed(2)}), and out to the lobby (x ${outX.toFixed(2)})`);
+    if (!await c.until(async () => (await door()) < 0.05, 5000)) fail('the door did not close behind you', { door: await door() });
+
+    // standing in its swing as it opens, it swings through you (it opens out into the lobby, toward you);
+    // once it stands open you can't walk on through it: north across where it stands (the leaf's line,
+    // z ≈ 4.12–4.2 from the hinge at x 51.1 to its tip at x ≈ 52.1) is blocked; past it only round its tip
+    for (const [sx, sz] of [[51.75, 4.45], [51.9, 4.3], [51.6, 4.22]] as const) {
+      // (out of its swing, so it shuts)
+      await c.ev('__acWorld.teleportY(54.5, 7.0, 3, 0, -6)');
+      if (!await c.until(async () => (await door()) < 0.05, 6000)) fail('the door did not close', { door: await door() });
+      await c.ev(`__acWorld.teleportY(${sx}, ${sz}, 3, -90, -6)`);
+      await c.wait(200);
+      // a step at it opens it
+      await hold('KeyW', 120);
+      if (!await c.until(async () => (await door()) >= 1.49, 2000, 30)) fail('the door did not open', { door: await door() });
+      await c.wait(200);
+      const start = await st();
+      // (look's yaw is the camera's: 180° from teleportY's facing; 0 faces north)
+      await c.ev('__acWorld.look(0, -6)');
+      let prev: St | null = null;
+      let through: unknown = null;
+      let minZ = 9;
+      await hold('KeyW', 1300, (s) => {
+        // a step from the leaf's south side to its north side within its span (not round its tip, not in
+        // the stair core past the doorway)
+        if (prev && prev.z > 4.12 && s.z < 4.12 && s.x > 51.15 && s.x < 52.15) through = { from: prev, to: s };
+        minZ = Math.min(minZ, s.z);
+        prev = s;
+      });
+      if (through) fail(`walked through the open leaf (it opened onto you at ${sx}, ${sz})`, through);
+      c.note(`in its swing at (${sx}, ${sz}) as it opened, put out at (${start.x.toFixed(2)}, ${start.z.toFixed(2)}), then north into it: stopped at z ${minZ.toFixed(2)} (the leaf's south face ≈ 4.2)`);
+    }
+    await c.shoot('Opened onto you, then north into it', { rigs: ['lobby', 'north', 'eyes'] });
+    await c.ev('__acWorld.teleportY(54.5, 7.0, 3, 0, -6)');
+    if (!await c.until(async () => (await door()) < 0.05, 6000)) fail('the door did not close', { door: await door() });
+
+    // click routes: the north lobby → the stair landing, and back (round the open leaf)
+    const route = async (from: [number, number, number], to: [number, number], name: string) => {
+      await c.ev(`__acWorld.teleportY(${from[0]}, ${from[1]}, 3, ${from[2]}, -6)`);
+      await c.wait(300);
+      await c.ev(`__acWorld.walkTo(${to[0]}, ${to[1]})`);
+      let crossed = false;
+      const there = await c.until(async () => {
+        const s = await st();
+        // (never inside the open leaf's place)
+        if ((await door()) > 0.3 && s.x > 51.15 && s.x < 52.2 && s.z > 3.9 && s.z < 4.3) crossed = true;
+        return Math.hypot(s.x - to[0], s.z - to[1]) < 0.25;
+      }, 15000, 60);
+      if (!there || crossed) fail(`click route ${name}`, { there, crossed, at: await st() });
+    };
+    await route([52.6, 1.9, 180], [50.24, 4.57], 'lobby → Stair 1');
+    await c.shoot('Click route: in the stair core', { rigs: ['eyes'] });
+    await route([50.24, 4.0, 90], [52.6, 1.9], 'Stair 1 → lobby');
+    await c.shoot('Click route: back in the lobby', { rigs: ['north', 'eyes'] });
+  },
+};
+
+const wardTalk: Scene = {
+  id: 'ward-talk', title: 'Ward 2 East: talking to the nurse in charge and a patient', map: 'night_shift', seed: 9, showUI: true,
+  about: 'Upstairs at night: walk up to Ana in the corridor by the station, press E, ask about the controlled-drug key, then go into room 205, wake Edith (post-op hip, muddled at night) and ask where she is. Look for: the tablet open with her reply, the nurse turned to you while you talk, the patient awake (eyes open) while you talk, and nobody floating or clipping.',
+  region: { x: 60.2, z: 12.4, r: 0.8, y: 3 },
+  rigs: [{ name: 'eyes', eyes: true },
+    { name: 'side', pos: [57.2, 4.6, 10.0], at: [61.2, 4.0, 13.0] },
+    { name: 'behind', pos: [59.3, 4.8, 9.5], at: [60.9, 4.1, 12.4] },
+    { name: 'foot', pos: [67.0, 4.55, 17.7], at: [64.6, 3.85, 17.6] },
+    { name: 'window', pos: [66.9, 4.6, 19.5], at: [64.7, 3.8, 17.2] }],
+  defaults: ['eyes', 'side', 'behind'],
+  async run(c) {
+    const ward = (id: string) => c.ev<{ x: number; z: number; walking: boolean; posture: string } | undefined>(`__acWorld.floors().ward.find(n => n.id === '${id}')`);
+    const focus = () => c.ev<string | null>('__acWorld.focus()?.key ?? null');
+    const tablet = c.page.locator('.tablet .talk');
+    await c.cam('first');
+    // up to Ward 2 East, and Ana to the corridor in front of the station's counter (her errand there: walkNpc)
+    await c.ev('__acWorld.teleportY(53.5, 4.0, 3, 90, 0)');
+    await c.page.waitForFunction('__acWorld.floors().level === 1');
+    if (!await c.ev("__acWorld.walkNpc('ward_ana', 60.2, 12.5, 180)")) throw new Error('Ana is missing');
+    if (!await c.until(async () => { const n = await ward('ward_ana'); return !!n && !n.walking && Math.hypot(n.x - 60.2, n.z - 12.5) < 0.1; }, 60000))
+      throw new Error('Ana did not reach the station: ' + JSON.stringify(await ward('ward_ana')));
+    // the server has Ward 2 East's people (views.ts): talkable, off the record
+    const view = await c.ev<{ id: string; talkable: boolean; offRecord?: boolean }[]>("__ac.store.get().view.npcs.filter(n => n.id.startsWith('ward_'))");
+    if (view.length !== 6 || view.some((n) => !n.talkable || !n.offRecord)) throw new Error('Ward people in the view: ' + JSON.stringify(view));
+    await c.ev('__acWorld.teleportY(60.2, 11.15, 3, 0, -6)');
+    if (!await c.until(async () => await focus() === 'npc:ward_ana', 5000)) throw new Error('No focus on Ana: ' + await focus());
+    await c.shoot('Ana by the station: E to talk', { region: { x: 60.2, z: 12.5, r: 0.7, y: 3 } });
+    await c.page.keyboard.press('KeyE');
+    await tablet.getByRole('button', { name: 'Who has the controlled-drug key?', exact: true }).click();
+    await tablet.locator('.bubble.npc').filter({ hasText: 'lanyard' }).waitFor();
+    await c.wait(900);
+    await c.shoot('Ana answers on the tablet', { region: { x: 60.2, z: 12.5, r: 0.7, y: 3 } });
+    await c.page.keyboard.press('Escape');
+    await tablet.waitFor({ state: 'hidden' });
+
+    // Room 205: clicking Edith with the cursor free wakes her and opens the tablet.
+    await c.ev('__acWorld.teleportY(64.75, 16.45, 3, 0, -32)');
+    if (!await c.until(async () => await focus() === 'ward:ward_pt_205', 5000)) throw new Error('No focus on Edith: ' + await focus());
+    const label = await c.ev<string>('__acWorld.focus().label');
+    if (!/Talk to Edith Rowe/.test(label)) throw new Error('Edith’s prompt: ' + label);
+    await c.shoot('Edith asleep in 205: E to talk', { rigs: ['foot', 'window', 'eyes'], region: { x: 64.72, z: 17.65, r: 0.9, y: 3 } });
+    if (await c.ev('!!document.pointerLockElement')) {
+      await c.page.mouse.click(W / 2, H / 2, { button: 'right' });
+      await c.page.waitForFunction('!document.pointerLockElement');
+    }
+    await c.page.mouse.click(W / 2, H / 2);
+    const box = tablet.locator('textarea');
+    await box.waitFor();
+    await box.fill('Hello Edith, sorry to wake you. Do you know where you are?');
+    await c.page.keyboard.press('Enter');
+    await tablet.locator('.bubble.npc').filter({ hasText: /is it morning|Who are you/ }).waitFor();
+    await c.wait(1200);
+    await c.shoot('Edith wakes and answers', { rigs: ['eyes', 'foot', 'window'], region: { x: 64.72, z: 17.65, r: 0.9, y: 3 } });
+  },
+};
+
+/** Ward 2 East's nurses on their rounds (ward.ts): every frame's step, to catch one put somewhere instead of walking */
+const WARD_JUMP = 0.35;
+const wardRounds: Scene = {
+  id: 'ward-rounds', title: 'Ward 2 East: the nurses walk into room 205', map: 'night_shift', seed: 9,
+  about: 'Upstairs at night, every ward nurse’s position is sampled each frame for the whole scene (on Floor 2 and while you are downstairs). Theo walks his round into 205 while you stand in the corridor; Ana walks hers in while you stand inside the room; Ana leaves 205 while you are downstairs and you come back up; Theo is stopped mid-walk to talk and walks on when the tablet closes; Ana brings the controlled-drug key and goes back. Look for: a nurse who appears in the room (or anywhere) without walking in through the door, a step longer than walking allows, someone floating or clipping a bed, sofa or chair on the way to the bedside.',
+  region: { x: 64.6, z: 16.5, r: 2.6, y: 3 },
+  rigs: [{ name: 'eyes', eyes: true },
+    { name: 'corridor', pos: [63.3, 4.7, 9.45], at: [64.5, 3.9, 14.5] },
+    { name: 'room', pos: [67.45, 4.8, 19.75], at: [64.5, 3.9, 15.6] },
+    { name: 'meds', pos: [60.0, 4.75, 17.2], at: [63.0, 4.3, 18.9] }],
+  defaults: ['eyes', 'corridor', 'room'],
+  async run(c) {
+    type W = { id: string; x: number; z: number; walking: boolean; stop: number; posture: string };
+    const ward = (id: string) => c.ev<W>(`__acWorld.floors().ward.find(n => n.id === '${id}')`);
+    const level = () => c.ev<number>('__acWorld.floors().level');
+    await c.cam('first');
+    // every frame: each nurse's step since the last frame (dt is capped at 50 ms a frame, so a walk is ≤ 6 cm)
+    await c.ev(`(() => {
+      const s = (globalThis.__wardSteps = { jumps: [], max: {}, frames: 0 });
+      const prev = {};
+      const tick = () => {
+        const f = __acWorld.floors();
+        for (const n of f.ward ?? []) {
+          if (n.id.startsWith('ward_pt')) continue;
+          const p = prev[n.id];
+          if (p) {
+            const d = Math.hypot(n.x - p.x, n.z - p.z);
+            s.max[n.id] = Math.max(s.max[n.id] ?? 0, d);
+            if (d > ${WARD_JUMP}) s.jumps.push({ id: n.id, d: Math.round(d * 100) / 100, level: f.level, from: [p.x, p.z, p.stop], to: [n.x, n.z, n.stop] });
+          }
+          prev[n.id] = n;
+        }
+        s.frames++;
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    })()`);
+    const steps = () => c.ev<{ jumps: { id: string; d: number; level: number; from: number[]; to: number[] }[]; max: Record<string, number>; frames: number }>('__wardSteps');
+    // her round, stop by stop (each wait cut short), until she makes for `stop` (or is there: put, not walked)
+    const roundTo = async (id: string, stop: number, ms = 150000) => {
+      let left = (await ward(id)).stop !== stop;
+      const ok = await c.until(async () => {
+        const n = await ward(id);
+        if (n.stop !== stop) left = true;
+        else if (left) return true;
+        if (!n.walking) await c.ev(`__acWorld.wardHurry('${id}')`);
+        return false;
+      }, ms, 250);
+      if (!ok) throw new Error(`${id} never set off for stop ${stop}: ${JSON.stringify(await ward(id))}`);
+    };
+    /** near (x, z) on her way to `stop` (false once she is at the stop without having come by) */
+    const near = async (id: string, x: number, z: number, r: number, ms: number, stop: number) => {
+      let by = false;
+      await c.until(async () => {
+        const n = await ward(id);
+        by = Math.hypot(n.x - x, n.z - z) < r;
+        return by || (!n.walking && n.stop === stop);
+      }, ms, 50);
+      return by;
+    };
+    const arrived = (id: string, stop: number, ms = 60000) => c.until(async () => { const n = await ward(id); return !n.walking && n.stop === stop; }, ms, 100);
+    const DOOR = { x: 64.4, z: 13 };
+    let stuck: { id: string; from: number; to: number }[] = [];
+    try {
+      await wardRoundsRun();
+    } finally {
+      // (also when a step above failed: what the samples saw so far)
+      const s = await steps();
+      c.note(`${s.frames} frames sampled; largest step: ${Object.entries(s.max).map(([id, d]) => `${id} ${d.toFixed(3)} m`).join(', ')}`);
+      for (const j of s.jumps) c.note(`JUMP ${j.id} ${j.d} m on level ${j.level}: ${JSON.stringify(j.from)} → ${JSON.stringify(j.to)}`);
+      console.log(`  ward steps: ${s.frames} frames, max ${JSON.stringify(s.max)}, ${s.jumps.length} jumps${s.jumps.length ? ': ' + JSON.stringify(s.jumps) : ''}`);
+      if (stuck.length || s.jumps.length) throw new Error(`${s.jumps.length} nurse jump(s) > ${WARD_JUMP} m; ${stuck.length} leg(s) of the rounds with no route`);
+    }
+
+    async function wardRoundsRun() {
+
+      // Floor 2: every leg of both rounds has a way on foot
+      await c.ev('__acWorld.teleportY(66.3, 9.45, 3, -28, -4)');
+      await c.page.waitForFunction('__acWorld.floors().level === 1');
+      const legs = await c.ev<{ id: string; from: number; to: number; ok: boolean }[]>('__acWorld.wardLegs()');
+      stuck = legs.filter((l) => !l.ok);
+      if (stuck.length) c.note(`legs with no route: ${stuck.map((l) => `${l.id} ${l.from}→${l.to}`).join(', ')}`);
+
+      // 1. in the corridor by 205's door: Theo's round brings him in (his 4th stop is 205's bedside)
+      await roundTo('ward_theo', 3);
+      // (a nurse put at the bedside instead of walking never passes the door: film her where she shows up)
+      if (await near('ward_theo', DOOR.x, DOOR.z, 1.2, 90000, 3)) await c.shoot('Theo at 205’s door (you in the corridor)', { rigs: ['eyes', 'corridor', 'room'] });
+      else c.note('Theo never passed 205’s door: ' + JSON.stringify(await ward('ward_theo')));
+      if (!await arrived('ward_theo', 3)) throw new Error('Theo did not reach 205’s bedside: ' + JSON.stringify(await ward('ward_theo')));
+      await c.shoot('Theo at 205’s bedside', { rigs: ['corridor', 'room'] });
+
+      // 2. inside 205 by its door: Ana's round brings her in (her 6th stop is 205's bedside)
+      await c.ev('__acWorld.teleportY(63.95, 16.0, 3, 172, -6)');
+      await roundTo('ward_ana', 5, 240000);
+      if (await near('ward_ana', DOOR.x, DOOR.z + 0.6, 1.0, 90000, 5)) await c.shoot('Ana comes in at 205’s door (you inside)', { rigs: ['eyes', 'room', 'corridor'] });
+      else c.note('Ana never came in at 205’s door: ' + JSON.stringify(await ward('ward_ana')));
+      if (!await arrived('ward_ana', 5)) throw new Error('Ana did not reach 205’s bedside: ' + JSON.stringify(await ward('ward_ana')));
+      await c.shoot('Ana at 205’s bedside', { rigs: ['room', 'corridor'] });
+
+      // 3. downstairs while Ana leaves 205; back up (the floor shows again: she is where her walk took her)
+      await c.ev('__acWorld.teleportY(53.5, 3.0, 0, 90, 0)');
+      await c.page.waitForFunction('__acWorld.floors().level === 0');
+      await c.ev("__acWorld.wardHurry('ward_ana')");
+      await c.ev("__acWorld.wardHurry('ward_theo')");
+      await c.wait(5000);
+      await c.ev('__acWorld.teleportY(66.3, 9.45, 3, -28, -4)');
+      await c.page.waitForFunction('__acWorld.floors().level === 1');
+      await c.wait(300);
+      await c.shoot('Back upstairs: Ana and Theo on their way out of 205', { rigs: ['eyes', 'corridor'] });
+      if (await level() !== 1) throw new Error('not on Floor 2');
+
+      // 4. Theo stops mid-walk, then resumes when the tablet is tucked or you leave earshot.
+      await roundTo('ward_theo', 5, 120000);
+      await c.wait(1200);
+      const t = await ward('ward_theo');
+      await c.ev(`__acWorld.teleportY(${(t.x + 0.9).toFixed(2)}, ${t.z.toFixed(2)}, 3, -90, -4)`);
+      await c.ev("__ac.store.set({ panel: { kind: 'npc', npcId: 'ward_theo' } })");
+      await c.wait(1500);
+      const held = await ward('ward_theo');
+      if (held.walking || Math.hypot(held.x - t.x, held.z - t.z) > 0.25) throw new Error(`Theo did not stop to talk: ${JSON.stringify(held)}`);
+      await c.shoot('Theo stops to talk', { rigs: ['eyes'] });
+      await c.ev('__ac.store.set({ tabletMin: true })');
+      const resumed = () => c.until(async () => (await ward('ward_theo')).walking, 5000, 50);
+      if (!await resumed()) throw new Error('Theo did not resume when the tablet was tucked');
+      await c.ev('__ac.store.set({ tabletMin: false })');
+      if (!await c.until(async () => !(await ward('ward_theo')).walking, 2000, 50)) throw new Error('Theo did not pause when the tablet reopened');
+      await c.ev('__acWorld.teleportY(53.5, 4, 3, 90, 0)');
+      if (!await resumed()) throw new Error('Theo did not resume when you went out of earshot');
+      await c.ev('__ac.store.set({ panel: null })');
+
+      // 4b. you step into his way and stay: he waits a moment, then walks round you (never through, never stuck)
+      const a = await ward('ward_theo');
+      await c.wait(300);
+      const b = await ward('ward_theo');
+      const len = Math.hypot(b.x - a.x, b.z - a.z);
+      if (b.walking && len > 0.05 && b.z > 9.7 && b.z < 12.3) {
+        const hx = (b.x - a.x) / len;
+        const hz = (b.z - a.z) / len;
+        const me = { x: b.x + hx * 1.0, z: b.z + hz * 1.0 };
+        await c.ev(`__acWorld.teleportY(${me.x.toFixed(2)}, ${me.z.toFixed(2)}, 3, ${deg(Math.atan2(-hx, -hz)).toFixed(0)}, -4)`);
+        let closest = Infinity;
+        const past = await c.until(async () => {
+          const n = await ward('ward_theo');
+          closest = Math.min(closest, Math.hypot(n.x - me.x, n.z - me.z));
+          return (n.x - me.x) * hx + (n.z - me.z) * hz > 0.6 || (!n.walking && n.stop !== b.stop);
+        }, 12000, 50);
+        c.note(`standing in Theo’s way: ${past ? 'he went round' : 'he did not get past'} (closest ${closest.toFixed(2)} m)`);
+        if (!past) throw new Error('Theo never got past you standing in his way: ' + JSON.stringify(await ward('ward_theo')));
+        await c.shoot('Theo has walked round you', { rigs: ['eyes'] });
+      } else c.note(`Theo not walking along the corridor after the talk (${JSON.stringify(b)}): skipped standing in his way`);
+
+      // 5. the controlled-drug key: Ana walks to the medication room, unlocks the cupboard, walks back
+      await c.ev('__acWorld.teleportY(62.45, 18.95, 3, 90, 10)');
+      const cdState = async () => (await c.ev<{ units: { id: string; lock?: { state: string } }[] }>('__acWorld.cabinets()')).units.find((u) => u.id === 'f2_med_cd')?.lock?.state;
+      if (!await c.until(async () => /f2_med_cd/.test(await c.ev<string>('__acWorld.focus()?.key ?? ""')), 4000)) c.note('no focus on the controlled-drug cupboard: ' + await c.ev('__acWorld.focus()?.key ?? null'));
+      await c.page.keyboard.press('KeyE');
+      await c.until(async () => await cdState() === 'tried', 3000, 50);
+      await c.wait(200);
+      await c.page.keyboard.press('KeyE');
+      const unlocked = await c.until(async () => (await c.ev<{ units: { id: string; lock?: { state: string } }[] }>('__acWorld.cabinets()')).units.find((u) => u.id === 'f2_med_cd')?.lock?.state === 'open', 60000, 150);
+      if (!unlocked) c.note('Ana did not unlock the controlled-drug cupboard');
+      await c.shoot('Ana has unlocked the cupboard', { rigs: ['meds'], region: { x: 62.4, z: 18.9, r: 1.2, y: 3 } });
+      await c.ev('__acWorld.teleportY(61.0, 17.2, 3, 0, -4)');
+      await c.wait(8000);
+    }
+  },
+};
+
 const rotationLocker: Scene = {
   id: 'rotation-locker', title: 'The resident’s locker', map: 'orientation', seed: 9, showUI: true,
   about: 'Read the directions from the rotation HUD, find the numbered door and open it to see this rotation’s souvenirs.',
@@ -1790,6 +2610,65 @@ const rotationLocker: Scene = {
   },
 };
 
+// ───────────────────────────── the road round the block (joyride.ts, exterior.ts ringRoads) ─────────────────────────────
+
+/** the van mid-turn at each corner of the loop (x, z, heading°: 0 = south, 90 = east) and a camera over the lot looking at it */
+const RING_CORNERS: { label: string; van: V3; rig: string }[] = [
+  { label: 'street into the east road', van: [94, 51, 135], rig: 'se' },
+  { label: 'east road into the service road', van: [94, -18.5, 225], rig: 'ne' },
+  { label: 'service road into the west road', van: [-22, -18.5, 315], rig: 'nw' },
+  { label: 'west road into the street', van: [-22, 51, 45], rig: 'sw' },
+];
+
+const ringRoad: Scene = {
+  id: 'ring-road', title: 'The ambulance on the road round the block, at night', map: 'night_shift', seed: 9,
+  about: 'With the spare keys you drive the ambulance off the lot and round the block: east along the street, up the east side road, west along the service road behind the ED, down the west side road. Filmed: the whole loop from above, then the van at each corner from over the lot and from the game’s camera behind it, and each side road’s mouth at eye height. Look for: asphalt meeting asphalt without z-fighting or gaps, the side roads meeting the street at its curb, the stop bar and the dashes flat on the road, the van’s wheels on the road (not floating, not sunk), no street light, hedge, fence or building in a road, the garage clear of the east road.',
+  region: { x: 94, z: 51, r: 4 },
+  rigs: [
+    { name: 'game', game: 'third' },
+    { name: 'overview', pos: [36, 110, 120], at: [36, 0, 18] },
+    { name: 'se', pos: [78, 16, 34], at: [94, 0, 50] },
+    { name: 'ne', pos: [78, 16, 2], at: [94, 0, -18.5] },
+    { name: 'nw', pos: [-6, 16, 2], at: [-22, 0, -18.5] },
+    { name: 'sw', pos: [-6, 16, 34], at: [-22, 0, 50] },
+    { name: 'westMouth', pos: [-20, 1.7, 34], at: [-22, 0, 47.5] },
+    { name: 'eastMouth', pos: [92, 1.7, 34], at: [94, 0, 47.5] },
+    { name: 'wheelsStreet', pos: [36, 0.45, 46.9], at: [36, 0.35, 52] },
+    { name: 'wheelsRoad', pos: [-17.9, 0.45, 20], at: [-22, 0.35, 20] },
+  ],
+  async run(c) {
+    // the keys (behind the accessible toilet), then in at the driver's door
+    const jr = () => c.ev<{ x: number; z: number; holdingKeys: boolean; driving: boolean }>('__acWorld.joyride()');
+    const parked = await jr();
+    await c.cam('first');
+    await c.tp(71.59, 10.1, 180, -29);
+    await c.wait(800);
+    await c.page.keyboard.press('KeyE');
+    if (!(await c.until(async () => (await jr()).holdingKeys, 3000))) throw new Error('could not pick up the ambulance keys');
+    await c.tp(parked.x + 2.2, parked.z + 1.9, -90, -10);
+    await c.wait(800);
+    await c.page.keyboard.press('KeyE');
+    if (!(await c.until(async () => (await jr()).driving, 8000))) throw new Error('could not get into the ambulance');
+    await c.cam('third');
+    await c.shoot('the whole loop', { rigs: ['overview'], region: { x: 36, z: 18, r: 1 } });
+    for (const { label, van: [x, z, h], rig } of RING_CORNERS) {
+      if (!(await c.ev<boolean>(`__acWorld.joyridePlace(${x}, ${z}, ${h})`))) throw new Error(`the van does not fit at ${label} (${x}, ${z}, ${h}°)`);
+      await c.ev(`__acWorld.look(${h - 180}, -14)`);
+      await c.wait(900);
+      await c.shoot(label, { rigs: [rig, 'game'], region: { x, z, r: 4 } });
+    }
+    // each side road's mouth at the street from eye height (the van out of the way, on the street)
+    await c.ev(`__acWorld.joyridePlace(36, 52, 90)`);
+    await c.wait(600);
+    await c.shoot('the side roads meet the street', { rigs: ['westMouth', 'eastMouth'], region: { x: 36, z: 52, r: 1 } });
+    // the wheels from the side, on the street and on the west road
+    await c.shoot('wheels on the street', { rigs: ['wheelsStreet'], region: { x: 36, z: 52, r: 1 } });
+    if (!(await c.ev<boolean>(`__acWorld.joyridePlace(-22, 20, 0)`))) throw new Error('the van does not fit on the west road');
+    await c.wait(600);
+    await c.shoot('wheels on the west road', { rigs: ['wheelsRoad'], region: { x: -22, z: 20, r: 1 } });
+  },
+};
+
 const laptopCart: Scene = {
   id: 'laptop-cart', title: 'The mobile charting cart', map: 'orientation', seed: 9,
   about: 'The desktop holds the laptop and its flat badge reader.',
@@ -1797,6 +2676,43 @@ const laptopCart: Scene = {
   rigs: [{ name: 'front', pos: [14.68, 1.48, 10.48], at: [15.6, 1.04, 10.15] },
     { name: 'side', pos: [15.08, 1.54, 9.51], at: [15.6, 1.04, 10.15] }],
   async run(c) { await c.shoot('Laptop and badge reader'); },
+};
+
+const wardStation: Scene = {
+  id: 'ward-station', title: 'Ward 2 East: the lobby plant and the nurses’ station', map: 'orientation', seed: 9,
+  about: 'Step out of the elevator and look at the plant and the chairs beside it, look at room 201’s door at night, then walk from the corridor round the counter to the desks behind it. Look for: leaves on stems (not blobs) over pebbles in the pot; chair runners and glides on the floor, not in it; no light on the foot of an open door leaf, and the night light’s pool inside the room; each desk chair’s back joined to its seat; a clear way in at the counter’s east end and room to pass behind the chairs.',
+  region: { x: 60.6, z: 14.8, r: 1.9, y: 3 },
+  rigs: [{ name: 'plant', pos: [53.9, 4.55, 5.3], at: [55.45, 3.8, 7.6] },
+    { name: 'plant-close', pos: [54.75, 4.15, 6.95], at: [55.45, 3.85, 7.6] },
+    { name: 'chairs-low', pos: [54.7, 3.2, 4.85], at: [55.4, 3.04, 5.9] },
+    { name: 'lounge-plant', pos: [49.9, 4.4, 18.1], at: [48.5, 3.85, 19.5] },
+    { name: 'door-room', pos: [57.6, 4.6, 5.2], at: [56.25, 3.3, 8.3] },
+    { name: 'door-hall', pos: [57.6, 4.4, 11.8], at: [56.6, 3.25, 8.8] },
+    { name: 'night-light', pos: [56.95, 3.6, 6.5], at: [56.15, 3.3, 7.6] },
+    { name: 'counter', pos: [60.2, 4.9, 10.4], at: [60.8, 3.5, 14.6] },
+    { name: 'behind', pos: [58.05, 4.75, 16.1], at: [61.6, 3.5, 13.9] },
+    { name: 'chair', pos: [62.5, 3.95, 15.3], at: [61.5, 3.55, 14.42] },
+    { name: 'eyes', eyes: true }],
+  async run(c) {
+    await c.cam('first');
+    // out of the elevator, facing the lobby (the plant on the left)
+    await c.ev('__acWorld.teleportY(54.65, 2.3, 3, 0, -6)');
+    await c.page.waitForFunction('__acWorld.floors().level === 1');
+    await c.wait(600);
+    await c.shoot('The lobby plant', { rigs: ['plant', 'plant-close', 'chairs-low', 'lounge-plant', 'eyes'], region: { x: 55.45, z: 7.6, r: 0.6, y: 3 } });
+    await c.shoot('Room 201’s door at night', { rigs: ['door-room', 'door-hall', 'night-light'], region: { x: 56.4, z: 8.2, r: 0.6, y: 3 } });
+    // from the corridor round the counter's east end to the middle desk's back
+    await c.ev('__acWorld.teleportY(62.9, 12.2, 3, 0, -10)');
+    await c.wait(300);
+    await c.shoot('At the station from the corridor', { rigs: ['counter', 'behind', 'chair'] });
+    await c.ev('__acWorld.walkTo(60.2, 15.35)');
+    const there = await c.until(async () => {
+      const at = await c.ev<{ x: number; z: number }>('__acWorld.state()');
+      return Math.hypot(at.x - 60.2, at.z - 15.35) < 0.2;
+    }, 15000);
+    if (!there) throw new Error('Could not walk round the counter to the desks: ' + JSON.stringify(await c.ev('__acWorld.state()')));
+    await c.shoot('Behind the desks', { rigs: ['behind', 'chair', 'eyes'] });
+  },
 };
 
 const stationSupplies: Scene = {
@@ -2579,7 +3495,115 @@ function costScene(provider: 'codex' | 'openai-api'): Scene {
 const codexCosts = costScene('codex');
 const openaiCosts = costScene('openai-api');
 
-const SCENES: Scene[] = [codexCosts, openaiCosts, llmMode, tabletObjects, settingsMenu, browserDemo, surgeVisitors, surgeCensus, surgeArrival('ambulance'), surgeArrival('walking'), surgeArrival('wheelchair'), nurseCollision, walkInScene(), catalogScene(true), catalogScene(false), laptopCart, stationSupplies, rotationLocker, waitingCollision, radioStory, rotationRounds, manualSave, faint, ems, crowd, rollator, nurses, coffee, handrub, handwash, restroomWash, sleevesUp, rubWalkOff, mask, sit, curtain, elevator, bedside, examUltrasound, embodiedBedside, bedsideDisposition, dischargeScene('walking'), dischargeScene('wheelchair'), stretcher, handbag];
+const ambulanceCab: Scene = {
+  id: 'ambulance-cab', title: 'The ambulance: climbing in, the cab, climbing out', map: 'orientation', seed: 9,
+  about: 'With the spare keys in hand, E at the driver’s door: you walk up, pull it open by its handle, step onto the running board and over the sill into the seat, pull it shut by its armrest, turn the key and take the wheel; A turns the steering wheel with your hands on it; E and you push the door open, step down and shut it behind you. Look for: hands on the handle, the wheel, the armrest and the door’s edge, not short of them; each foot flat on the running board, the floor or the ground, none sliding; knees and head clear of the sill and the roof; the driver seen through the glass; the closed door’s shut lines (no gap, no step); glass, mirror, door card and livery swinging with the door; seats on pedestals on the floor; the column running from the wheel into the dash (no floating wheel); the dash down to the floor; the headliner under the roof; nobody in the door’s way as it swings.',
+  region: { x: 42.6, z: 30.4, r: 1.4 },
+  rigs: [{ name: 'door', pos: [45.4, 1.6, 29.4], at: [42.6, 1.15, 30.6] },
+    { name: 'quarter', pos: [45.6, 2.3, 35.2], at: [42.2, 1.25, 30.4] },
+    { name: 'near', pos: [44.3, 1.9, 33.1], at: [42.6, 1.05, 30.4] },
+    { name: 'cab', pos: [43.5, 1.85, 29.7], at: [41.4, 1.15, 31.1] },
+    { name: 'eyes', eyes: true }],
+  defaults: ['door', 'quarter', 'cab'],
+  async run(c) {
+    await c.cam('first');
+    // the spare keys behind the accessible restroom's toilet (world/joyride.ts)
+    await c.tp(71.59, 10.1, 180, -29);
+    await c.wait(800);
+    await c.page.keyboard.press('KeyE');
+    await c.wait(500);
+    const jr = () => c.ev<{ phase: string; door: number; clock: number; holdingKeys: boolean; x: number; z: number }>('__acWorld.joyride()');
+    if (!(await jr()).holdingKeys) throw new Error('could not pick up the keys: ' + JSON.stringify(await jr()));
+    const j = await jr();
+    await c.tp(j.x + 2.2, j.z + 1.9, -90, -10);
+    await c.wait(600);
+    await c.shoot('At the driver’s door, shut');
+    // getting in or out, held at a moment while it is filmed
+    const hold = async (t: number) => {
+      await c.ev(`__acWorld.joyrideHold(${t})`);
+      if (!(await c.until(async () => { const s = await jr(); return s.phase !== 'parked' && s.clock >= t - 0.001; }, 8000))) throw new Error(`no moment at ${t} s: ${JSON.stringify(await jr())}`);
+      await c.wait(250);
+    };
+    await c.ev('__acWorld.joyrideHold(0.45)');
+    await c.page.keyboard.press('KeyE');
+    await hold(0.45);
+    await c.shoot('A hand on the handle', { rigs: ['door', 'near', 'eyes'] });
+    await hold(0.75);
+    await c.shoot('Pulling the door open', { rigs: ['door', 'near', 'eyes'] });
+    await hold(1.5);
+    await c.shoot('Up on the running board, a hand on the wheel', { rigs: ['door', 'near', 'eyes'] });
+    await hold(2.38);
+    await c.shoot('Seated, pulling the door shut', { rigs: ['door', 'near', 'eyes'] });
+    await c.ev('__acWorld.joyrideHold(null)');
+    await c.until(async () => (await jr()).phase === 'driving', 6000);
+    await c.wait(900);
+    await c.shoot('In the seat, the door shut', { rigs: ['eyes', 'door', 'cab'] });
+    await c.page.keyboard.down('KeyA');
+    await c.wait(600);
+    await c.shoot('Steering left', { rigs: ['eyes', 'cab'] });
+    await c.page.keyboard.up('KeyA');
+    await c.wait(500);
+    await c.ev('__acWorld.joyrideHold(0.85)');
+    await c.page.keyboard.press('KeyE');
+    await hold(0.85);
+    await c.shoot('A foot out on the running board', { rigs: ['door', 'near', 'eyes'] });
+    await hold(1.34);
+    await c.shoot('Stepping down', { rigs: ['door', 'near', 'eyes'] });
+    await hold(1.95);
+    await c.shoot('Pushing the door shut', { rigs: ['door', 'near', 'eyes'] });
+    await c.ev('__acWorld.joyrideHold(null)');
+    await c.until(async () => { const s = await jr(); return s.phase === 'parked' && s.door === 0; }, 5000);
+    await c.wait(300);
+    await c.shoot('Out, the door shut behind', { rigs: ['door', 'quarter'] });
+  },
+};
+
+const ambulanceSiren: Scene = {
+  id: 'ambulance-siren', title: 'The ambulance with its lights and siren on, at night', map: 'night_shift', seed: 9,
+  about: 'On the street and at the curb of the lot with the keys in the ignition; Q switches lights and siren on, and off again. The lights alternate red and white, so the frames catch either. Look for: lenses lit in step with the halo on the paint round them; the light on the road round, soft-edged and level, running on over the curb, with no square or hard edge, no z-fighting; mirrors and wheels dark against it, not cut by it; the red on the road seen from the seat; nothing of it left once it is off.',
+  region: { x: 36, z: 51, r: 4 },
+  rigs: [
+    { name: 'game', game: 'third' },
+    { name: 'front', pos: [45.5, 2.2, 47.4], at: [37, 1.3, 51] },
+    { name: 'side', pos: [34.5, 1.5, 43.4], at: [36, 1.2, 51] },
+    { name: 'above', pos: [28, 11, 41], at: [36, 0, 51] },
+    { name: 'eyes', eyes: true },
+  ],
+  defaults: ['game', 'front', 'side', 'above'],
+  async run(c) {
+    const jr = () => c.ev<{ x: number; z: number; holdingKeys: boolean; driving: boolean; siren: boolean }>('__acWorld.joyride()');
+    const parked = await jr();
+    await c.cam('first');
+    await c.tp(71.59, 10.1, 180, -29);
+    await c.wait(800);
+    await c.page.keyboard.press('KeyE');
+    if (!(await c.until(async () => (await jr()).holdingKeys, 3000))) throw new Error('could not pick up the ambulance keys');
+    await c.tp(parked.x + 2.2, parked.z + 1.9, -90, -10);
+    await c.wait(800);
+    await c.page.keyboard.press('KeyE');
+    if (!(await c.until(async () => (await jr()).driving, 8000))) throw new Error('could not get into the ambulance');
+    if (!(await c.ev<boolean>(`__acWorld.joyridePlace(36, 51, 90)`))) throw new Error('the van does not fit on the street');
+    await c.cam('third');
+    await c.ev(`__acWorld.look(-90, -12)`);
+    await c.wait(700);
+    await c.shoot('On the street, lights off', { rigs: ['game', 'front'] });
+    await c.page.keyboard.press('KeyQ');
+    if (!(await c.until(async () => (await jr()).siren, 2000))) throw new Error('Q did not switch the siren on');
+    await c.wait(300);
+    await c.shoot('Lights and siren on');
+    await c.wait(410);
+    await c.shoot('…the other colour');
+    await c.cam('first');
+    await c.wait(500);
+    await c.shoot('From the seat', { rigs: ['eyes'] });
+    await c.cam('third');
+    await c.page.keyboard.press('KeyQ');
+    await c.wait(500);
+    await c.shoot('Off again', { rigs: ['game', 'above'] });
+  },
+};
+
+const SCENES: Scene[] = [ringRoad, ambulanceCab, ambulanceSiren, cabinetClose, fireDoorLeaf, codexCosts, openaiCosts, llmMode, tabletObjects, settingsMenu, browserDemo, surgeVisitors, surgeCensus, surgeArrival('ambulance'), surgeArrival('walking'), surgeArrival('wheelchair'), nurseCollision, walkInScene(), catalogScene(true), catalogScene(false), laptopCart, stationSupplies, wardStation, cameraWalls, wardTalk, wardRounds, rotationLocker, waitingCollision, radioStory, rotationRounds, manualSave, faint, ems, crowd, rollator, nurses, coffee, handrub, handwash, restroomWash, sleevesUp, rubWalkOff, mask, sit, sitChairs, curtain, elevator, bedside, examUltrasound, embodiedBedside, bedsideDisposition, dischargeScene('walking'), dischargeScene('wheelchair'), stretcher, handbag];
 
 // ───────────────────────────── running a scene ─────────────────────────────
 
@@ -2707,6 +3731,10 @@ async function film(context: BrowserContext, url: string, sc: Scene): Promise<{ 
       return true;
     }
     await cam('third');
+    if ('game' in rig) {
+      await resetCams();
+      return true;
+    }
     if ('around' in rig) {
       await ev('__acWorld.cam(null)');
       await ev(`__acWorld.amenity('cam', ${JSON.stringify({ around: rig.around, yaw: rig.yaw, pitch: rig.pitch, dist: rig.dist, fov: rig.fov ?? 45, up: rig.up ?? 0 })})`);

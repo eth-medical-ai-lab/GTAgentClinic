@@ -98,7 +98,7 @@ export interface SavedCabinet {
   parts: { goal: 0 | 1; t: number; contents: SavedItem[] }[];
 }
 export interface SavedAmenities {
-  seated?: { seat: { kind: 'chair' | 'sofa'; id: string; x: number; y: number; z: number; rot: number; seatY: number; lx: number; out: { x: number; z: number } }; furniture: string; nextSip: number;
+  seated?: { seat: { kind: 'chair' | 'sofa' | 'seat'; id: string; x: number; y: number; z: number; rot: number; seatY: number; lx: number; out: { x: number; z: number } }; furniture: string; nextSip: number;
     spots: { item: string; x: number; y: number; z: number; yaw: number; side: 'R' | 'L' }[] };
   seq: number;
   sold: number;

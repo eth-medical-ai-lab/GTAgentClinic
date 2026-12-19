@@ -23,7 +23,7 @@ export function HelpPanel(props: { onClose: () => void }) {
           <ul>
             <li><kbd>E</kbd> talk to the person / use the object you're facing</li>
             <li>Things lying around: <kbd>E</kbd> picks one up, into your right hand, then your left (a tray needs both). With your hands full, put something down first. <kbd>F</kbd> inspects what you last picked up; <kbd>G</kbd> puts it down on the surface you look at, or at your feet</li>
-            <li>Off duty for a minute: <kbd>E</kbd> at the cafeteria or workroom coffee machine makes a coffee; <kbd>E</kbd> on a free café chair sits you down to drink it; bins and the waiting room's vending machine work too. None of it is scored</li>
+            <li>Off duty for a minute: <kbd>E</kbd> at the cafeteria or workroom coffee machine makes a coffee; <kbd>E</kbd> on a free chair or sofa sits you down to drink it (<kbd>E</kbd> or WASD stands you up); bins and the waiting room's vending machine work too. None of it is scored</li>
             <li>Clean hands: <kbd>E</kbd> on a hand-rub dispenser (outside and inside every bay and patient room, at every sink) for an alcohol rub; <kbd>E</kbd> on a sink's soap dispenser washes with soap and water. Before and after each patient you examine: the debrief lists it (WHO moments 1 and 4), unscored</li>
             <li>Masks: <kbd>E</kbd> on a mask box (the walk-in entrance, the ambulance entrance, the nurses' station, outside a room on droplet precautions) puts one on; <kbd>M</kbd> takes it off into the bin, a fresh one next time</li>
             <li>Speak instead of typing: hold <kbd>{PTT_KEY_LABEL}</kbd> (the key under <kbd>Esc</kbd>) or hold 🎤 while you talk; letting go sends. A quick tap on 🎤 sends when you pause.</li>

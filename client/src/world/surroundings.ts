@@ -2,7 +2,8 @@
  * What you see beyond the hospital lot, in every direction:
  *
  *   north   the rest of the campus behind the ED: the main tower (rooftop sign, helipad with
- *           edge lights, mechanical penthouse) and a lower wing, a service road
+ *           edge lights, mechanical penthouse) and a lower wing (the road round the block, the
+ *           service road behind the ED included, is exterior.ts's: the ambulance drives it)
  *   east    a five-level parking garage with a lit stair tower, office and apartment blocks
  *   west    a medical office building, apartment blocks
  *   south   past the street: a riverside park and promenade with lanterns, a quay with a railing,
@@ -21,7 +22,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { MeshStandardNodeMaterial, type Node as TslNode } from 'three/webgpu';
 import { abs, asin, atan, attribute, cameraViewMatrix, clamp, float, floor, fract, fwidth, int, max, mix, normalWorld, positionWorld, pow, select, sin, smoothstep, step, time, uniform, uniformArray, vec3, vec4 } from 'three/tsl';
-import type { ExtLight } from './exterior';
+import { poleCollider, type ExtLight } from './exterior';
 import { G, add, canvasTexture, makeCanvas, own, pbr, trackGeo } from './materials';
 import { outdoor, solid } from './vehicles';
 
@@ -36,10 +37,15 @@ export interface SurroundInput {
   streetZ1: number;
   /** driveway spans along x (no poles in them) */
   driveways: [number, number][];
+  /** how far you can walk (exterior.ts walkBounds): what is in reach is solid */
+  walk: { minX: number; maxX: number; minZ: number; maxZ: number };
 }
 
 export interface Surroundings {
+  /** fences, hedges and poles */
   colliders: THREE.Box3[];
+  /** the buildings you can walk up to */
+  buildings: THREE.Box3[];
   lights: ExtLight[];
   setNight(night: boolean): void;
 }
@@ -245,6 +251,7 @@ function block(k: Kit, st: StyleKey, x0: number, z0: number, x1: number, z1: num
   for (let i = 0; i < n; i++) fa.set([v, x0, z0, y0 + h], i * 4);
   g.setAttribute('facade', new THREE.BufferAttribute(fa, 4));
   k.boxes.push(g);
+  k.walls.push(Object.assign(new THREE.Box3(new THREE.Vector3(x0, y0, z0), new THREE.Vector3(x1, y0 + h, z1)), { name: 'building' }));
   paint(k.far, G.box(x1 - x0 + 0.5, 0.6, z1 - z0 + 0.5), ROOF, false, (x0 + x1) / 2, y0 + h + 0.3, (z0 + z1) / 2);
   // obstruction lights on the roof corners of tall buildings
   if (y0 + h > 40) for (const [x, z] of [[x0, z0], [x1, z0], [x0, z1], [x1, z1]]) add(k.far, G.sphere(0.3, 8, 6), k.red, x, y0 + h + 0.85, z);
@@ -274,6 +281,8 @@ interface Kit {
   far: THREE.Object3D;
   /** façade boxes, merged into one mesh at the end */
   boxes: THREE.BufferGeometry[];
+  /** where the buildings stand */
+  walls: THREE.Box3[];
   glowMats: THREE.MeshStandardMaterial[];
   /** red obstruction lights */
   red: THREE.MeshStandardMaterial;
@@ -283,7 +292,7 @@ interface Kit {
 /** main tower behind the ED (sign, helipad, penthouse, obstruction lights) and the lower wing */
 function campusNorth(k: Kit, s: SurroundInput) {
   const { far } = k;
-  const { x0: tx0, x1: tx1, z0: tz0, z1: tz1, h: th } = block(k, 'hospital', s.W * 0.1, -46, s.W * 0.7, -22, 7 * 4.2 + 1.0);
+  const { x0: tx0, x1: tx1, z0: tz0, z1: tz1, h: th } = block(k, 'hospital', s.W * 0.1, -56, s.W * 0.7, -32, 7 * 4.2 + 1.0);
   // projecting crown band, mechanical penthouse
   paint(far, G.box(tx1 - tx0 + 0.8, 1.3, tz1 - tz0 + 0.8), '#c4c1ba', false, (tx0 + tx1) / 2, th + 0.65, (tz0 + tz1) / 2);
   solidBlock(k, '#5a5f63', (tx0 + tx1) / 2 - 7, tz0 + 6, (tx0 + tx1) / 2 + 7, tz1 - 5, 4.6, th + 1.3);
@@ -347,13 +356,14 @@ function campusNorth(k: Kit, s: SurroundInput) {
   paint(far, G.cone(0.25, 1.4, 10), '#f07a1a', false, hx + 9.5 + 0.7, hy + 3.3, hz + 5, 0, 0, -Math.PI / 2);
   for (const [x, z] of [[tx0 + 0.4, tz1 - 0.4], [tx1 - 0.4, tz1 - 0.4], [tx0 + 0.4, tz0 + 0.4], [tx1 - 0.4, tz0 + 0.4]]) add(far, G.sphere(0.22, 10, 6), red, x, th + 1.55, z);
   // lower wing to the east
-  block(k, 'hospital', tx1 - 2, -44, Math.max(tx1 + 24, s.W * 1.22), -22.8, 4 * 4.2 + 1.0);
+  block(k, 'hospital', tx1 - 2, -54, Math.max(tx1 + 24, s.W * 1.22), -32.8, 4 * 4.2 + 1.0);
 }
 
 /** parking garage east of the lot (stair tower, P sign), office + apartments beyond */
 function campusEast(k: Kit, s: SurroundInput) {
   const { far } = k;
-  const gar = block(k, 'garage', s.lotX1 + 10, -5, s.lotX1 + 48, Math.min(s.streetZ0 - 8, 40), 5 * 3.2 + 0.9);
+  // (east of the side road round the block: exterior.ts lotPlan ring)
+  const gar = block(k, 'garage', s.lotX1 + 19, -5, s.lotX1 + 48, Math.min(s.streetZ0 - 8, 40), 5 * 3.2 + 0.9);
   const gx0 = gar.x0;
   const gz1 = gar.z1;
   const core = block(k, 'office', gx0 - 0.6, gz1 - 7, gx0 + 6, gz1 + 0.6, 5 * 4.0 + 1.0);
@@ -444,7 +454,9 @@ function campusEdge(near: THREE.Object3D, x: number, z0: number, z1: number, out
   add(near, G.rbox(1.1, 1.35, len - 0.2, 0.25, 2), hedge, x + out * 1.1, 0.675, zc);
   for (let z = z0 + 1.2, i = 0; z < z1 - 0.9; z += 2.1 + ((i * 7) % 3) * 0.4, i++) shrub(near, x + out * (1.1 + (((i * 5) % 3) - 1) * 0.12), z, 0.55, 0.42, 9000 + i * 13 + Math.round(x), 1.1);
   for (const z of [z0 + 0.25, z1 - 0.25]) shrub(near, x + out * 1.1, z, 0.72, 1.32, 9500 + Math.round(z * 7 + x), 0);
-  colliders.push(new THREE.Box3(new THREE.Vector3(x - 0.3, 0, z0), new THREE.Vector3(x + 0.3, 2, z1)));
+  // (the fence and the hedge outside it)
+  const [a, b] = [x - out * 0.3, x + out * 1.65];
+  colliders.push(new THREE.Box3(new THREE.Vector3(Math.min(a, b), 0, z0), new THREE.Vector3(Math.max(a, b), 2, z1)));
 }
 
 /** cobra-head street lights: pole, mast arm over the road, glowing head */
@@ -471,7 +483,7 @@ export function riverPlan(s: { lotX1: number; streetZ1: number }) {
 }
 
 /** river south of the street: park + promenade, quay with railing, water, far bank, a lit bridge */
-function riverfront(k: Kit, s: SurroundInput, tree: TreeFn, glow: THREE.Material) {
+function riverfront(k: Kit, s: SurroundInput, tree: TreeFn, glow: THREE.Material, colliders: THREE.Box3[]) {
   const { far } = k;
   const rnd = rng(77);
   const { Q, Qf, bx } = riverPlan(s);
@@ -488,7 +500,11 @@ function riverfront(k: Kit, s: SurroundInput, tree: TreeFn, glow: THREE.Material
     for (const y of [0.62, 1.12]) paint(far, G.box(b - a, y > 1 ? 0.06 : 0.04, 0.06), STEEL, true, (a + b) / 2, y, Q + 0.2);
     for (let x = a + 1; x < b; x += 2.4) paint(far, G.box(0.06, 1.0, 0.06), STEEL, true, x, 0.64, Q + 0.2);
   }
-  for (let x = X0 + 9; x < X1; x += 16) if (Math.abs(x - bx) > 11) lantern(far, x, Q - 0.45, glow);
+  for (let x = X0 + 9; x < X1; x += 16) {
+    if (Math.abs(x - bx) <= 11) continue;
+    lantern(far, x, Q - 0.45, glow);
+    colliders.push(poleCollider(x, Q - 0.45));
+  }
   add(far, G.box(L, 2.9, 0.7), concrete, cx, -1.45, Q + 0.6);
   far.add(new THREE.Mesh(flat(X0, Q + 0.9, X1, Qf + 0.2, -2.6), own(waterMaterial())));
   add(far, G.box(L, 2.9, 0.7), concrete, cx, -1.45, Qf + 0.55);
@@ -555,7 +571,7 @@ function riverfront(k: Kit, s: SurroundInput, tree: TreeFn, glow: THREE.Material
  */
 export function buildSurroundings(near: THREE.Object3D, far: THREE.Object3D, s: SurroundInput, f: { shrub: ShrubFn; tree: TreeFn; glow: THREE.Material }): Surroundings {
   const red = solid('#ff6b5b', 0.4, 0, { emissive: '#ff1d10', ei: 3 });
-  const k: Kit = { far, boxes: [], glowMats: [red], red, rnd: rng(901) };
+  const k: Kit = { far, boxes: [], walls: [], glowMats: [red], red, rnd: rng(901) };
   campusNorth(k, s);
   campusEast(k, s);
   campusWest(k, s);
@@ -564,9 +580,6 @@ export function buildSurroundings(near: THREE.Object3D, far: THREE.Object3D, s: 
   const lights: ExtLight[] = [];
   campusEdge(near, s.lotX0 - 0.55, -2, s.perimZ1 - 0.2, -1, f.shrub, colliders);
   campusEdge(near, s.lotX1 + 0.55, -2, s.perimZ1 - 0.2, 1, f.shrub, colliders);
-  // service road behind the ED (from the medical office building to past the garage)
-  far.add(new THREE.Mesh(flat(s.lotX0 - 16, -18.5, s.lotX1 + 60, -7.5, 0.0), ext(pbr('lot_asphalt', { color: '#8d8d92', tile: 3.4, roughness: 0.92, tag: 'ext' }))));
-  for (let x = s.lotX0 - 14; x < s.lotX1 + 58; x += 6) paint(far, G.box(3, 0.004, 0.12), '#d8d6ce', false, x, 0.006, -13);
   // near-side street lights, staggered with the far side; real lights only in front of the hospital
   const zl = s.perimZ1 + 1.5;
   for (let x0 = Math.ceil((s.lotX0 - 170) / 32) * 32 + 16; x0 < s.lotX1 + 170; x0 += 32) {
@@ -574,9 +587,10 @@ export function buildSurroundings(near: THREE.Object3D, far: THREE.Object3D, s: 
     const dw = s.driveways.find(([a, b]) => x0 > a - 2 && x0 < b + 2);
     const x = dw ? (x0 - dw[0] < dw[1] - x0 ? dw[0] - 2.2 : dw[1] + 2.2) : x0;
     streetLight(far, x, zl, 1, f.glow);
+    colliders.push(poleCollider(x, zl));
     if (x > s.lotX0 - 8 && x < s.lotX1 + 8) lights.push({ kind: 'spot', pos: new THREE.Vector3(x, 7.8, zl + 2.0), target: new THREE.Vector3(x, 0, zl + 5.0), color: '#ffd9ae', intensity: 70, distance: 24, angle: 1.05, penumbra: 0.7 });
   }
-  riverfront(k, s, f.tree, f.glow);
+  riverfront(k, s, f.tree, f.glow, colliders);
   // every façade in one mesh, one draw call (kept whole by the exterior's merge: it carries the style attribute)
   const fac = facadeMaterial();
   const merged = mergeGeometries(k.boxes, false);
@@ -586,8 +600,10 @@ export function buildSurroundings(near: THREE.Object3D, far: THREE.Object3D, s: 
     facades.userData.keep = true;
     far.add(facades);
   }
+  const inReach = (b: THREE.Box3) => b.max.x > s.walk.minX - 1 && b.min.x < s.walk.maxX + 1 && b.max.z > s.walk.minZ - 1 && b.min.z < s.walk.maxZ + 1;
   return {
-    colliders,
+    colliders: colliders.filter(inReach),
+    buildings: k.walls.filter(inReach),
     lights,
     setNight(night: boolean) {
       fac.night.value = night ? 1 : 0;

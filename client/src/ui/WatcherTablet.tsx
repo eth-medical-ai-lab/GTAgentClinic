@@ -12,10 +12,9 @@ import { client } from '../net';
 import { store, useStore } from '../store';
 import { ChatInput, Transcript } from './Chat';
 import { useDockPull, useTuck } from './tuck';
+import { EARSHOT_M } from './speech';
 import { useWatcherThread, watcherId, watcherSaid } from './watcher';
 
-/** beyond this distance (m) you can't talk to someone (as on the player's tablet) */
-const EARSHOT_M = 4.2;
 const INTRO = "Hi, I'm a medical student with the doctor's team. The doctor will be with you shortly.";
 
 const QUICK: Record<string, string[]> = {

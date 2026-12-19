@@ -28,6 +28,14 @@ const WALL_T = 0.12;
 const PART_T = 0.1;
 const DOOR_H = 2.25;
 const LOW_H = 1.05;
+/** the floor's top over the slab (m): sheet vinyl, raised at the nurses' station, a bathroom's between */
+const VINYL = 0.006;
+const STATION_VINYL = 0.012;
+const BATH_VINYL = 0.009;
+/** how far a prop in a room (not a bathroom) stands over the slab: that room's vinyl (amenities.ts sits you on its chairs) */
+export function vinylLift(L: LevelDef, room: string): number {
+  return L.rooms.find((r) => r.id === room)?.kind === 'station' ? STATION_VINYL : VINYL;
+}
 const TALL_PROPS = new Set<string>(['board', 'tv', 'lamp', 'hangingSign', 'wallSign', 'poster', 'litSign', 'menuBoard', 'handDryer', 'handRub', 'diagSet', 'aed', 'callPanel', 'fireDoor', 'elevatorDoor', 'canopy']);
 // (sinks, basins and hand-rub dispensers are hygiene.ts targets: E uses them, F reads their card)
 const INSPECTABLE = new Set(['crashCart', 'bed', 'ivPole', 'vitalsMachine', 'medDispenser', 'cart', 'cabinet', 'coffee', 'fridge', 'printer', 'sofa', 'aed', 'toilet']);
@@ -148,7 +156,7 @@ export function buildUpperLevel(layout: LayoutDef, L: LevelDef): UpperBuilt {
     const set = r.kind === 'office' ? 'floor_alt' : 'floor_vinyl';
     const mat = pbr(set, { color: tint(r.floor, r.kind === 'station' ? 0.1 : 0.45), tile: set === 'floor_alt' ? 0.75 : 1.0, roughness: 0.62, normalScale: 0.35 });
     // 6 mm above the slab: the ground floor's troffer frames reach 3 mm into it
-    baseStatic.add(new THREE.Mesh(floorGeo(r.rect.x, r.rect.z, r.rect.w, r.rect.d, Y + (r.kind === 'station' ? 0.012 : 0.006)), mat));
+    baseStatic.add(new THREE.Mesh(floorGeo(r.rect.x, r.rect.z, r.rect.w, r.rect.d, Y + (r.kind === 'station' ? STATION_VINYL : VINYL)), mat));
   }
   const bathFloor = pbr('floor_vinyl', { color: '#9fb0b8', tile: 0.6, roughness: 0.75, normalScale: 0.5 });
   const bathrooms = new Map<string, Rect>();
@@ -162,7 +170,7 @@ export function buildUpperLevel(layout: LayoutDef, L: LevelDef): UpperBuilt {
     // the partitions are two sides of the bathroom; the room's walls are the others
     const rect = { x: x0, z: z0, w: Math.min(x1, r.rect.x + r.rect.w) - x0, d: z1 - z0 };
     bathrooms.set(r.id, rect);
-    baseStatic.add(new THREE.Mesh(floorGeo(rect.x + 0.05, rect.z + 0.05, rect.w - 0.05, rect.d - 0.05, Y + 0.009), bathFloor));
+    baseStatic.add(new THREE.Mesh(floorGeo(rect.x + 0.05, rect.z + 0.05, rect.w - 0.05, rect.d - 0.05, Y + BATH_VINYL), bathFloor));
   }
 
   // ── wall runs: solid pieces between openings, a sill below windows and a lintel above ──
@@ -455,10 +463,18 @@ export function buildUpperLevel(layout: LayoutDef, L: LevelDef): UpperBuilt {
   const blackScreen = own(new THREE.MeshStandardMaterial({ color: '#07090b', roughness: 0.12, metalness: 0.2 }));
   const wardBoard = new WardBoard();
   out.board = wardBoard;
+  /** the floor's top under (x, z) in a room, over the slab: furniture stands on the vinyl, not in it */
+  const floorTop = (room: string, x: number, z: number) => {
+    const b = bathrooms.get(room);
+    if (b && x > b.x && x < b.x + b.w && z > b.z && z < b.z + b.d) return BATH_VINYL;
+    return roomKind.get(room) === 'station' ? STATION_VINYL : VINYL;
+  };
   for (const p of L.props) {
     const built = buildProp(p);
     const g = built.group;
-    g.position.set(p.x, Y + (p.y ?? 0), p.z);
+    // the whole prop goes up with the floor (whatever it carries at p.y, a screen on a desk, goes too)
+    const lift = floorTop(p.room, p.x, p.z);
+    g.position.set(p.x, Y + lift + (p.y ?? 0), p.z);
     g.rotation.y = p.rot ?? 0;
     const hanging = TALL_PROPS.has(p.kind) || (p.y ?? 0) > 0.9;
     (hanging ? tallStatic : baseStatic).add(g);
@@ -472,16 +488,17 @@ export function buildUpperLevel(layout: LayoutDef, L: LevelDef): UpperBuilt {
     if (p.solid) {
       const cb = box.clone();
       cb.min.y = Y;
-      out.colliders.push(cb);
+      // (by its prop's id, as downstairs: a chair you sit in stops being solid, amenities.ts)
+      out.colliders.push(Object.assign(cb, { name: p.id }));
     }
     const sh = surfaceHeight(p.kind);
-    if (sh !== undefined) out.surfaces.push({ box: box.clone(), y: Y + sh });
+    if (sh !== undefined) out.surfaces.push({ box: box.clone(), y: Y + lift + sh });
     const se = seatHeight(p.kind);
     if (se !== undefined) {
       const desk = p.kind === 'chair' && (roomKind.get(p.room) === 'station' || /desk/.test(p.id));
       // (a sofa's seat is in front of its back cushions: props.ts, amenities.ts SOFA)
       const fwd = p.kind === 'sofa' ? 0.045 : 0;
-      out.seats.push({ x: p.x + Math.sin(p.rot ?? 0) * fwd, z: p.z + Math.cos(p.rot ?? 0) * fwd, y: Y + se, rot: p.rot ?? 0, kind: p.kind === 'sofa' ? 'sofa' : desk ? 'desk' : 'chair' });
+      out.seats.push({ x: p.x + Math.sin(p.rot ?? 0) * fwd, z: p.z + Math.cos(p.rot ?? 0) * fwd, y: Y + lift + se, rot: p.rot ?? 0, kind: p.kind === 'sofa' ? 'sofa' : desk ? 'desk' : 'chair' });
     }
     if (INSPECTABLE.has(p.kind)) {
       const ib = box.clone().expandByScalar(0.04);
@@ -503,22 +520,27 @@ export function buildUpperLevel(layout: LayoutDef, L: LevelDef): UpperBuilt {
     headwall(tallStatic, r.rect.x + WALL_T, Y, bed.z, hours?.mats[0] ?? diffuser);
     const tb = bedsideTable();
     const tz = bed.z + (r.spots.entry && r.spots.entry.z > bed.z ? 0.95 : -0.95) * 0.98;
-    tb.position.set(r.rect.x + 0.42, Y, tz);
+    tb.position.set(r.rect.x + 0.42, Y + VINYL, tz);
     tb.rotation.y = Math.PI / 2;
     baseStatic.add(tb);
     tb.updateMatrixWorld(true);
     const tbBox = new THREE.Box3().setFromObject(tb);
     out.colliders.push(tbBox);
     out.interactables.push({ key: `fx:${r.id}_table`, target: { kind: 'inspect', subject: 'bedsideTable', label: 'Inspect bedside table' }, box: tbBox.clone().expandByScalar(0.04), center: tbBox.getCenter(new THREE.Vector3()), level: L.index });
-    // amber night light at 0.35 m by the door, and the dim pool of light it gives the floor
+    // amber night light at 0.35 m on the wall beside the way in, and the dim pool of light it gives the floor.
+    // It sits past the open door leaf (which stands 0.05–1.31 m into the room against this wall): behind
+    // the leaf, its light lit the leaf's foot as if shining through the wood. Point lights cast no shadows
+    // here, so its reach stays short of the corridor wall too.
     const e = r.spots.entry!;
+    const doorZ = r.doors[0].side === 'n' ? r.rect.z : r.rect.z + r.rect.d;
+    const nlZ = doorZ + Math.sign(e.z - doorZ) * 1.6;
     const nlMat = own(new THREE.MeshStandardMaterial({ color: '#f6efe2', emissive: '#ffb45a', emissiveIntensity: 0, roughness: 0.4 }));
     const wallX = r.rect.x + WALL_T + 0.012;
-    add(tallStatic, G.rbox(0.025, 0.07, 0.12, 0.008), lambert('#eef0ee', { roughness: 0.4 }), wallX, Y + 0.35, e.z, 0, 0, 0);
+    add(tallStatic, G.rbox(0.025, 0.07, 0.12, 0.008), lambert('#eef0ee', { roughness: 0.4 }), wallX, Y + 0.35, nlZ, 0, 0, 0);
     // lens 3 mm proud of the housing's face (1.5 mm flickered)
-    add(tall, G.plane(0.1, 0.045), nlMat, wallX + 0.0155, Y + 0.35, e.z, 0, Math.PI / 2, 0).userData.noMerge = true;
-    const nl = new THREE.PointLight('#ffb766', 0, 3.2, 2);
-    nl.position.set(wallX + 0.25, Y + 0.32, e.z);
+    add(tall, G.plane(0.1, 0.045), nlMat, wallX + 0.0155, Y + 0.35, nlZ, 0, Math.PI / 2, 0).userData.noMerge = true;
+    const nl = new THREE.PointLight('#ffb766', 0, 1.7, 2);
+    nl.position.set(wallX + 0.25, Y + 0.32, nlZ);
     out.nightLights.push({ light: nl, mat: nlMat, room: r.id });
   }
 
@@ -703,11 +725,12 @@ export class WardBoard {
     c.font = '700 19px ui-sans-serif, system-ui, sans-serif';
     ['ROOM', 'PATIENT', 'AGE', 'ADMITTED FOR', 'RN', 'ALERTS'].forEach((h, i) => c.fillText(h, cols[i], 92));
     const rows: [string, string, string, string, string, string, string][] = [
-      ['201', 'M.K.', '78 F', 'Community-acquired pneumonia', 'Ana', 'Falls risk', '#e0a10b'],
-      ['202', 'R.D.', '64 M', 'Heart failure, decompensated', 'Ana', 'Strict I/O · AM wt', '#7fa4b5'],
+      // the people you can talk to in these rooms (content/smalltalk.ts: Dorothy Pryce, Len Baptiste, Adrian Moss, Edith Rowe)
+      ['201', 'D.P.', '81 F', 'Community-acquired pneumonia', 'Ana', 'Falls risk', '#e0a10b'],
+      ['202', 'L.B.', '78 M', 'Heart failure, decompensated', 'Ana', 'Strict I/O · AM wt', '#7fa4b5'],
       ['203', '—', '', 'Clean · ready for admission', '', '', ''],
-      ['204', 'J.T.', '55 M', 'Cellulitis, left leg', 'Theo', 'IV cefazolin 06:00', '#7fa4b5'],
-      ['205', 'E.W.', '83 F', 'Hip fracture, post-op day 1', 'Theo', 'Delirium screen', '#e8590c'],
+      ['204', 'A.M.', '44 M', 'Cellulitis, left leg', 'Theo', 'IV cefazolin 06:00', '#7fa4b5'],
+      ['205', 'E.R.', '86 F', 'Hip fracture, post-op day 2', 'Theo', 'Delirium screen', '#e8590c'],
       ['206', '—', '', 'Clean · ready for admission', '', '', ''],
     ];
     const rowH = 64;

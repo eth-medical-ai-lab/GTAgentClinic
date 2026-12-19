@@ -198,10 +198,16 @@ function GameScreen() {
     const exploring = panel === null || tucked || panel.kind === 'locker';
     worldRef.current?.setInputMode(!boot.done || slotsOpen ? 'none' : exploring ? 'full' : panel.kind === 'npc' || panel.kind === 'tablet' ? 'walk' : 'none');
     // talking to or examining a patient in bed: the doctor turns to them at the bedside (world/care.ts)
-    worldRef.current?.setCare?.(panel?.kind === 'npc' ? panel.npcId : null);
+    worldRef.current?.setCare?.(panel?.kind === 'npc' ? panel.npcId : null, tucked);
     client.focus(tucked ? null : focusFor(panel));
     if (panel?.kind !== 'npc' && tabletMin) store.set({ tabletMin: false });
   }, [slotsOpen, panel, tabletMin, boot.done]);
+
+  // the spare ambulance keys are hidden somewhere: find them and the ambulance is yours (world/joyride.ts).
+  // A watcher (an agent's shift) has no hands for them.
+  useEffect(() => {
+    worldRef.current?.setJoyride(!observing);
+  }, [observing, layoutId, boot.done]);
 
   useEffect(() => {
     const world = worldRef.current;

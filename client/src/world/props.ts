@@ -224,10 +224,12 @@ function waitingChair(g: THREE.Group, seat: string) {
   caster(rboxB(g, 0.5, 0.46, 0.07, 0.035, s, 0, 0.5, -0.22));
   const fr = M.chrome();
   // the sled's runners rest ON the floor (on small glides): with the tube's centre 1 cm up, most of it
-  // was below the floor line and the frame looked sunk into it
+  // was below the floor line and the frame looked sunk into it. One tube per side: down the front leg,
+  // along the floor, up the back leg into the backrest, with tight bends (a spline from the runner straight
+  // to the seat bowed under the floor before it turned up, and the runner's front end stopped on the floor)
   const glide = M.black();
   for (const x of [-0.25, 0.25]) {
-    tube(g, [[x, 0.02, 0.24], [x, 0.02, -0.22], [x, 0.4, -0.2], [x, 0.94, -0.25]], 0.012, fr, 16, 6);
+    tube(g, [[x, 0.4, 0.21], [x, 0.14, 0.235], [x, 0.05, 0.24], [x, 0.02, 0.2], [x, 0.02, -0.1], [x, 0.02, -0.19], [x, 0.05, -0.222], [x, 0.12, -0.225], [x, 0.4, -0.2], [x, 0.94, -0.25]], 0.012, fr, 48, 6);
     tube(g, [[x, 0.4, 0.22], [x, 0.62, 0.18], [x, 0.62, -0.18]], 0.012, fr, 12, 6);
     for (const z of [0.2, -0.18]) rboxB(g, 0.032, 0.009, 0.06, 0.003, glide, x, 0, z);
   }
@@ -237,12 +239,213 @@ function officeChair(g: THREE.Group) {
   const mesh = M.fabric('#3c4247');
   caster(rboxB(g, 0.5, 0.08, 0.48, 0.035, mesh, 0, 0.44, 0.02));
   caster(rboxB(g, 0.46, 0.5, 0.06, 0.04, mesh, 0, 0.58, -0.24));
+  // the tilt mechanism under the seat, and the steel spine that carries the backrest from it (without
+  // them the back floated 6 cm over the seat): back from the mechanism, up behind the backrest, bolted on
+  rboxB(g, 0.24, 0.045, 0.24, 0.01, M.black(), 0, 0.395, 0.0);
+  tube(g, [[0, 0.41, -0.08], [0, 0.405, -0.2], [0, 0.44, -0.27], [0, 0.55, -0.287], [0, 0.78, -0.284]], 0.017, M.black(), 20, 8);
+  rboxB(g, 0.09, 0.2, 0.018, 0.006, M.black(), 0, 0.6, -0.276);
   cylB(g, 0.025, 0.36, M.chrome(), 0, 0.1, 0, 10);
   for (let i = 0; i < 5; i++) {
     const a = (i / 5) * Math.PI * 2;
     add(g, G.rbox(0.3, 0.03, 0.04, 0.012), M.black(), Math.cos(a) * 0.15, 0.08, Math.sin(a) * 0.15, 0, -a, 0);
     add(g, G.sphere(0.03, 8, 6), M.black(), Math.cos(a) * 0.29, 0.03, Math.sin(a) * 0.29);
   }
+}
+
+// ───────────────────────────── potted plant ─────────────────────────────
+
+/** the planter's rim and the top-dressing inside it (m) */
+const POT_RIM = 0.404;
+const SOIL_Y = 0.355;
+/** leaves stay this close to the pot's axis: plants stand 0.38 m or more from a wall's face */
+const PLANT_REACH = 0.36;
+
+/** numbers in [0, 1) from a prop's id: each plant differs, and looks the same on every load (cosmetic, not game randomness) */
+function idStream(id: string): () => number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619);
+  return () => {
+    h = (h + 0x6d2b79f5) | 0;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** a dracaena leaf's face: glossy dark green, a paler midrib and fine parallel veins, yellow-green where its base sheathes the stem (v = 0) */
+function leafMat(shade: 0 | 1): THREE.MeshStandardMaterial {
+  const m = canvasMat(`plantLeaf|${shade}`, 64, 256, (ctx, w, h) => {
+    const [base, body, tip] = shade ? ['#97a75a', '#3a7839', '#2d6830'] : ['#8b9c53', '#2e6331', '#255529'];
+    // the canvas's bottom row is v = 0 (textures flip y)
+    const along = ctx.createLinearGradient(0, h, 0, 0);
+    along.addColorStop(0, base);
+    along.addColorStop(0.14, body);
+    along.addColorStop(1, tip);
+    ctx.fillStyle = along;
+    ctx.fillRect(0, 0, w, h);
+    // darker toward the margins, where the blade curls away from the light
+    const across = ctx.createLinearGradient(0, 0, w, 0);
+    across.addColorStop(0, 'rgba(8,28,10,0.38)');
+    across.addColorStop(0.28, 'rgba(8,28,10,0)');
+    across.addColorStop(0.72, 'rgba(8,28,10,0)');
+    across.addColorStop(1, 'rgba(8,28,10,0.38)');
+    ctx.fillStyle = across;
+    ctx.fillRect(0, 0, w, h);
+    for (let x = 3; x < w; x += 5) {
+      ctx.fillStyle = x % 2 ? 'rgba(190,220,150,0.08)' : 'rgba(0,20,0,0.09)';
+      ctx.fillRect(x, 0, 1, h);
+    }
+    ctx.fillStyle = 'rgba(205,228,155,0.42)';
+    ctx.fillRect(w / 2 - 1.5, 0, 3, h);
+  }, { roughness: 0.4 });
+  m.side = THREE.DoubleSide;
+  return m;
+}
+
+/**
+ * One strap leaf, its base at the origin heading +x: `len` long and up to `wid` wide, springing up at
+ * `rise` rad and bowing over under its own weight (`droop` rad more by the tip), its halves folded up
+ * `fold` rad about the midrib and the blade twisted `twist` rad by the tip; the margins ripple a little.
+ * Narrow where it clasps the stem, broadest a fifth of the way along, then tapering to a point.
+ * u runs across the blade, v from the base (0) to the tip (1).
+ */
+function strapLeaf(len: number, wid: number, rise: number, droop: number, fold: number, twist: number): THREE.BufferGeometry {
+  const N = 10;
+  const ACROSS = [-1, -0.5, 0, 0.5, 1];
+  const pos: number[] = [];
+  const uv: number[] = [];
+  const index: number[] = [];
+  const p = new THREE.Vector3();
+  const dir = new THREE.Vector3();
+  const side = new THREE.Vector3();
+  const up = new THREE.Vector3();
+  const v = new THREE.Vector3();
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    const pitch = rise - droop * Math.pow(t, 1.5);
+    const roll = twist * t;
+    const [sp, cp, sr, cr] = [Math.sin(pitch), Math.cos(pitch), Math.sin(roll), Math.cos(roll)];
+    dir.set(cp, sp, 0);
+    // across the blade (+z, rolled about the midrib) and its upper face
+    side.set(-sp * sr, cp * sr, cr);
+    up.set(-sp * cr, cp * cr, -sr);
+    const w = wid * Math.min(1, 0.3 + 4 * t) * Math.pow(Math.max(0, 1 - Math.pow(t, 2.2)), 0.6);
+    for (const a of ACROSS) {
+      const h = (a * w) / 2;
+      const ripple = Math.abs(a) === 1 ? 0.06 * w * Math.sin(t * 21 + a * 1.7) : 0;
+      v.copy(p).addScaledVector(side, Math.cos(fold) * h).addScaledVector(up, Math.abs(h) * Math.sin(fold) + ripple);
+      pos.push(v.x, v.y, v.z);
+      uv.push((a + 1) / 2, t);
+    }
+    p.addScaledVector(dir, len / N);
+  }
+  for (let i = 0; i < N; i++)
+    for (let j = 0; j < ACROSS.length - 1; j++) {
+      const a = i * ACROSS.length + j;
+      const c = a + ACROSS.length;
+      index.push(a, c, a + 1, a + 1, c, c + 1);
+    }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geo.setIndex(index);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/** how far a leaf placed at (ox, oy, oz), turned `yaw` about y, reaches from the pot's axis, and its lowest point */
+function leafSpan(geo: THREE.BufferGeometry, ox: number, oy: number, oz: number, yaw: number): { reach: number; low: number } {
+  const pa = geo.getAttribute('position');
+  const c = Math.cos(yaw);
+  const s = Math.sin(yaw);
+  let reach = 0;
+  let low = Infinity;
+  for (let i = 0; i < pa.count; i++) {
+    const x = pa.getX(i);
+    const z = pa.getZ(i);
+    reach = Math.max(reach, Math.hypot(ox + x * c + z * s, oz - x * s + z * c));
+    low = Math.min(low, oy + pa.getY(i));
+  }
+  return { reach, low };
+}
+
+/**
+ * A potted dracaena: three cut canes of staggered height in a tapered planter topped with pebbles, each
+ * crowned by a shoot carrying a rosette of strap leaves (the young ones upright in the middle, the old
+ * ones bowed out and down). The id varies canes and leaves; a leaf that would reach past PLANT_REACH
+ * (into a wall) is shortened, one that would hang to the rim droops less.
+ */
+function pottedPlant(g: THREE.Group, id: string) {
+  const rnd = idStream(id);
+  const jit = (s: number) => (rnd() * 2 - 1) * s;
+  // the planter: tapered, a rolled rim, its inside down to the top-dressing (double-sided: the lathe's
+  // faces look out on the wall and in on the rim)
+  const profile = [[0, 0], [0.158, 0], [0.166, 0.008], [0.211, 0.384], [0.214, 0.397], [0.208, POT_RIM], [0.2, 0.399], [0.197, 0.372], [0.193, 0.34]];
+  const pot = trackGeo(new THREE.LatheGeometry(profile.map(([r, y]) => new THREE.Vector2(r, y)), 40));
+  caster(add(g, pot, lambert('#3a3f43', { roughness: 0.55, side: THREE.DoubleSide })));
+  // soil reaching just into the inner wall, and river pebbles over it
+  add(g, G.circle(0.1955, 40), lambert('#2e241c', { roughness: 1 }), 0, SOIL_Y, 0, -Math.PI / 2, 0, 0);
+  const stones = ['#a29f97', '#85827b', '#bfbbb1'].map((c) => lambert(c, { roughness: 0.8 }));
+  for (let i = 0; i < 28; i++) {
+    const a = rnd() * Math.PI * 2;
+    const r = Math.sqrt(rnd()) * 0.165;
+    const s = 0.011 + rnd() * 0.01;
+    add(g, G.sphere(1, 8, 6), stones[i % 3], Math.cos(a) * r, SOIL_Y + s * 0.2, Math.sin(a) * r, 0, rnd() * Math.PI, 0).scale.set(s, s * 0.55, s * 0.8);
+  }
+  const caneMat = lambert('#7b6b58', { roughness: 0.9 });
+  const scarMat = lambert('#5b4c3c', { roughness: 0.95 });
+  const waxMat = lambert('#6e3b2c', { roughness: 0.5 });
+  const shootMat = lambert('#58703a', { roughness: 0.7 });
+  const leaves = [leafMat(0), leafMat(1)];
+  const Y = new THREE.Vector3(0, 1, 0);
+  const flat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI / 2);
+  const a0 = rnd() * Math.PI * 2;
+  [0.38, 0.6, 0.82].forEach((tall, c) => {
+    const az = a0 + c * 2.09 + jit(0.25);
+    const hgt = tall * (0.92 + rnd() * 0.16);
+    const lean = 0.02 + rnd() * 0.02;
+    const base = new THREE.Vector3(Math.cos(az) * 0.035, SOIL_Y - 0.04, Math.sin(az) * 0.035);
+    const top = new THREE.Vector3(base.x + Math.cos(az) * lean, SOIL_Y + hgt, base.z + Math.sin(az) * lean);
+    const axis = top.clone().sub(base).normalize();
+    const along = new THREE.Quaternion().setFromUnitVectors(Y, axis);
+    caster(tube(g, [[base.x, base.y, base.z], [top.x, top.y, top.z]], 0.019, caneMat, 2, 10));
+    // the leaf scars ringing the cane, and the wax sealing its cut top
+    for (let y = 0.07 + rnd() * 0.04; y < hgt - 0.05; y += 0.055 + rnd() * 0.04) {
+      const at = base.clone().lerp(top, (y + 0.04) / (hgt + 0.04));
+      add(g, G.torus(0.0192, 0.0028, 4, 14), scarMat, at.x, at.y, at.z).quaternion.copy(along).multiply(flat);
+    }
+    add(g, G.cyl(0.0196, 0.0196, 0.008, 12), waxMat, top.x, top.y, top.z).quaternion.copy(along);
+    // the shoot springs from just under the cut, out and up
+    const sAz = az + jit(0.6);
+    const out = (d: number, rise: number) => new THREE.Vector3(Math.cos(sAz) * d, rise, Math.sin(sAz) * d);
+    const s0 = base.clone().lerp(top, 1 - 0.035 / (hgt + 0.04)).add(out(0.014, 0));
+    const sLen = 0.08 + rnd() * 0.05;
+    const shoot = new THREE.CatmullRomCurve3([s0, s0.clone().add(out(0.028, sLen * 0.5)), s0.clone().add(out(0.038, sLen))]);
+    caster(tube(g, shoot.points.map((q) => [q.x, q.y, q.z] as [number, number, number]), 0.011, shootMat, 8, 8));
+    const n = 15 + Math.floor(rnd() * 4);
+    for (let k = 0; k < n; k++) {
+      const age = 1 - k / (n - 1); // 1: the oldest, lowest leaf; 0: the youngest, at the shoot's tip
+      const at = shoot.getPoint(0.15 + 0.85 * (k / (n - 1)));
+      const yaw = k * 2.39996 + c * 1.3 + jit(0.3);
+      const ox = at.x + Math.cos(yaw) * 0.008;
+      const oz = at.z - Math.sin(yaw) * 0.008;
+      let len = (0.3 + 0.18 * age) * (0.9 + rnd() * 0.2);
+      let droop = (0.35 + 1.0 * age) * (0.85 + rnd() * 0.3);
+      const rise = 1.4 - 1.1 * age + jit(0.12);
+      const wid = 0.052 + 0.014 * rnd();
+      const twist = jit(0.5);
+      let geo = strapLeaf(len, wid, rise, droop, 0.32, twist);
+      for (let tries = 0; tries < 8; tries++) {
+        const { reach, low } = leafSpan(geo, ox, at.y, oz, yaw);
+        if (reach <= PLANT_REACH && low >= POT_RIM + 0.06) break;
+        if (reach > PLANT_REACH) len *= 0.88;
+        if (low < POT_RIM + 0.06) droop *= 0.8;
+        geo.dispose();
+        geo = strapLeaf(len, wid, rise, droop, 0.32, twist);
+      }
+      caster(add(g, trackGeo(geo), leaves[rnd() < 0.25 + 0.5 * (1 - age) ? 1 : 0], ox, at.y, oz, 0, yaw, 0));
+    }
+  });
 }
 
 // ───────────────────────────── east wing: canvas signage helpers ─────────────────────────────
@@ -1468,7 +1671,7 @@ export function buildProp(p: PropDef): BuiltProp {
     }
     case 'chair':
       // a desk chair is an office chair in any room (e.g. registration in the waiting room)
-      if (/^st_|wr_|desk/.test(p.id)) {
+      if (isDeskChair(p)) {
         officeChair(g);
         // it rolls: kept out of the static merge, so getting up from a workstation pushes it back (workstationChairs.ts)
         g.userData.deskChair = p.id;
@@ -1539,23 +1742,9 @@ export function buildProp(p: PropDef): BuiltProp {
       casters(g, [-0.28, 0.28], [-0.2, 0.2], 0.05);
       break;
     }
-    case 'plant': {
-      add(g, G.cyl(0.2, 0.15, 0.38, 24), lambert('#3e4448', { roughness: 0.45 }), 0, 0.19, 0);
-      // soil 3 mm proud of the pot's top (level with it, the two discs flickered)
-      add(g, G.cyl(0.18, 0.18, 0.02, 24), lambert('#3b2c22', { roughness: 1 }), 0, 0.373, 0);
-      // leaves: tilted ellipses around stems
-      const leaf = lambert('#3f7a45', { roughness: 0.6, side: THREE.DoubleSide });
-      const leaf2 = lambert('#4f8f4f', { roughness: 0.6, side: THREE.DoubleSide });
-      for (let i = 0; i < 26; i++) {
-        const a = i * 2.39996;
-        const r = 0.06 + (i % 5) * 0.035;
-        const y = 0.5 + (i / 26) * 0.75;
-        const m = add(g, G.circle(0.11, 10), i % 2 ? leaf : leaf2, Math.cos(a) * r, y, Math.sin(a) * r, -0.9 + (i % 3) * 0.3, -a, 0);
-        m.scale.set(0.45, 1.2, 1);
-      }
-      for (let i = 0; i < 3; i++) tube(g, [[0, 0.38, 0], [Math.cos(i * 2.1) * 0.05, 0.8, Math.sin(i * 2.1) * 0.05], [Math.cos(i * 2.1) * 0.09, 1.2, Math.sin(i * 2.1) * 0.09]], 0.01, lambert('#5a4a2e', { roughness: 0.9 }), 8, 5);
+    case 'plant':
+      pottedPlant(g, p.id);
       break;
-    }
     case 'cabinet':
       // a cupboard open at the front behind doors that swing (supplies, linen, a wardrobe, lockers, a file): cabinetModels.ts
       buildCabinet(p, g);
@@ -1823,4 +2012,9 @@ export function seatHeight(kind: string): number | undefined {
     default:
       return undefined;
   }
+}
+
+/** a chair built as an office chair (a desk chair, by its id): the others are waiting-room chairs */
+export function isDeskChair(p: PropDef): boolean {
+  return p.kind === 'chair' && /^st_|wr_|desk/.test(p.id);
 }

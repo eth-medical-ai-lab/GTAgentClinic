@@ -5,7 +5,9 @@
 import { ANALYTES, EXAM_MANEUVERS, ORDERS } from '../../shared/catalog';
 import { dischargeStatus, DISPO_LABELS, lengthOfStay, type EhrSection } from '../../shared/types';
 import { formatLabValue, formatVitalsLine, labUnit, refRangeText } from '../../shared/units';
-import { LAYOUTS, roomById } from '../../shared/layout';
+import { LAYOUTS } from '../../shared/layout';
+import { locationLabel, upperLevels, WARD_PEOPLE } from '../../shared/floors';
+import { SMALL_TALK } from '../../content/smalltalk';
 import { POCUS_WINDOWS, pocusManeuver } from '../../shared/pocus';
 import { ATTENDING_LINE, escalationText } from './escalation';
 import { M, type GameSession, type PatientState } from './session';
@@ -32,7 +34,7 @@ export function boardText(s: GameSession): string {
 export function observationText(s: GameSession, recentLines = 6): string {
   const units = s.settings.units;
   const out: string[] = [];
-  out.push(`TIME ${s.clock()} (${Math.round(s.t / M)} of ${s.scenario.durationMin} min) — map "${s.scenario.title}" — you are in: ${roomById(s.layout, s.playerLocation)?.label ?? s.playerLocation} (${s.playerLocation})${s.ended ? ' — SHIFT ENDED' : ''}`);
+  out.push(`TIME ${s.clock()} (${Math.round(s.t / M)} of ${s.scenario.durationMin} min) — map "${s.scenario.title}" — you are in: ${locationLabel(s.layout, s.playerLocation)} (${s.playerLocation})${s.ended ? ' — SHIFT ENDED' : ''}`);
   out.push(boardText(s));
   // who is here
   const here: string[] = [];
@@ -48,6 +50,9 @@ export function observationText(s: GameSession, recentLines = 6): string {
     here.push(`${st.def.title} ${st.def.name} (npcId: ${st.def.id})${st.activity ? ` — ${st.activity}` : ''}`);
   }
   out.push(`People here: ${here.length ? here.join('; ') : 'nobody you can talk to'}.`);
+  // upstairs on Ward 2 East: its nurses and inpatients, for a word off the record (npc/smalltalk.ts)
+  const ward = WARD_PEOPLE.filter((w) => w.room === s.playerLocation && SMALL_TALK[w.id]);
+  if (ward.length) out.push(`Off the record here (small talk: no game time, not scored): ${ward.map((w) => `${SMALL_TALK[w.id].fullName ?? SMALL_TALK[w.id].name}, ${w.title} (npcId: ${w.id})`).join('; ')}.`);
   // belongings/documents at this bedside (inspect them: brown-bag med review, letters…)
   const items = s.items().filter(({ p }) => p.bed === s.playerLocation);
   if (items.length) out.push(`Belongings you can inspect here: ${items.map(({ p, item }) => `${item.label} ${p.given.has(item.id) ? 'with the patient, in bed' : `on the ${item.where}`}${p.inspected.has(item.id) ? ' (inspected)' : ''} (itemId: ${item.id})`).join('; ')}.`);
@@ -144,7 +149,9 @@ export function catalogText(): string {
   for (const o of Object.values(ORDERS)) cats.set(o.category, [...(cats.get(o.category) ?? []), `${o.code} = ${o.name}${o.med ? ` [doses: ${o.med.doses.join(' | ')}]` : ''}`]);
   const exam = EXAM_MANEUVERS.map((m) => `${m.id} = ${m.system}: ${m.label}`).join('\n');
   const rooms = [...LAYOUTS.ed.rooms, ...(LAYOUTS.ed_surge.treatmentSpaces ?? [])].map((r) => `${r.id} = ${r.label}${r.id.startsWith('hall_') ? ' (Full Roster)' : ''}${r.hours ? ` (open ${String(r.hours[0]).padStart(2, '0')}:00–${r.hours[1]}:00)` : ''}`).join('\n');
-  return `${[...cats.entries()].map(([k, v]) => `## ${k}\n${v.join('\n')}`).join('\n\n')}\n\n## exam maneuvers\n${exam}\n\n## locations (move to: room id)\n${rooms}\n\n${ESCALATE_DOC}\n\n${POCUS_DOC}`;
+  // the floors above (no case needs you there; their people are off the record: small talk only)
+  const upstairs = upperLevels(LAYOUTS.ed).flatMap((l) => l.rooms.map((r) => `${r.id} = ${l.name} · ${r.label}`)).join('\n');
+  return `${[...cats.entries()].map(([k, v]) => `## ${k}\n${v.join('\n')}`).join('\n\n')}\n\n## exam maneuvers\n${exam}\n\n## locations (move to: room id)\n${rooms}${upstairs ? `\n\n## upstairs (Ward 2 East: its nurses and inpatients are off the record, small talk only)\n${upstairs}` : ''}\n\n${ESCALATE_DOC}\n\n${POCUS_DOC}`;
 }
 
 export function contactsText(s: GameSession): string {

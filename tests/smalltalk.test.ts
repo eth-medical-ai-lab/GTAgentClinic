@@ -16,12 +16,13 @@ import { debrief } from '../server/sim/scoring';
 import { GameSession } from '../server/sim/session';
 import { buildView } from '../server/sim/views';
 import { castVoice } from '../server/tts/casting';
+import { WARD_PEOPLE, wardPerson } from '../shared/floors';
 import type { Action, LlmStatus } from '../shared/types';
 import { voiceTraits } from '../shared/voices';
 
 const brain = new NpcBrain(null);
 const LLM: LlmStatus = { provider: 'offline', label: 'offline', ok: true };
-const ROSTER = [...Object.keys(PERSONAS), FLOAT_RN.id, ...STAFF.filter((s) => !s.talkable).map((s) => s.id)];
+const ROSTER = [...Object.keys(PERSONAS), FLOAT_RN.id, ...STAFF.filter((s) => !s.talkable).map((s) => s.id), ...WARD_PEOPLE.map((w) => w.id)];
 
 /** what nobody off the record may ever say: the shift's patients, their families, their diagnoses */
 const CASE_NAMES = Object.values(CASES).flatMap((c) => [c.patient.firstName, c.patient.lastName, ...(c.family ? c.family.name.split(' ') : [])]);
@@ -58,7 +59,7 @@ function state(npcId: string, o: Partial<ScriptState> = {}): ScriptState {
 }
 
 describe('small talk: who can be talked to', () => {
-  it('everyone who walks around has a persona: the crowd, the stand-in nurse and every non-gameplay staff member', () => {
+  it('everyone who walks around has a persona: the crowd, the stand-in nurse, every non-gameplay staff member and Ward 2 East', () => {
     for (const id of ROSTER) expect(SMALL_TALK[id], id).toBeDefined();
     for (const st of STAFF.filter((s) => s.talkable)) expect(SMALL_TALK[st.id], st.id).toBeUndefined();
     expect(Object.keys(SMALL_TALK).sort()).toEqual([...new Set(ROSTER)].sort());
@@ -204,7 +205,7 @@ describe('small talk: scripted replies (offline)', () => {
   it('every persona answers every probe in a sentence or three, never naming a case patient or a diagnosis, with no actions', () => {
     for (const [id, p] of Object.entries(SMALL_TALK)) {
       for (const [k, text] of PROBES.entries()) {
-        const r = scriptedReply(p, text, state(id, { turn: k % 3, room: id.startsWith('caf_') ? 'cafeteria' : id.startsWith('cl_') ? 'clinic' : 'waiting' }));
+        const r = scriptedReply(p, text, state(id, { turn: k % 3, room: wardPerson(id)?.room ?? (id.startsWith('caf_') ? 'cafeteria' : id.startsWith('cl_') ? 'clinic' : 'waiting') }));
         expect(r.say.length, `${id}: ${text}`).toBeGreaterThan(1);
         expect(r.say.split(/[.!?]+\s/).length, `${id}: ${r.say}`).toBeLessThanOrEqual(4);
         expect(r.actions).toEqual([]);
@@ -239,6 +240,149 @@ describe('small talk: scripted replies (offline)', () => {
   });
 });
 
+describe('small talk: Ward 2 East upstairs', () => {
+  const ODD = ['Purple elephants?', 'Tell me a joke', 'Hmm', 'What do you think of the weather?', 'Banana?', 'Do you like football?'];
+  /** a step-mode shift with the player in a ward room */
+  const at = async (map: string, room: string) => {
+    const s = new GameSession({ scenarioId: map, seed: 7, playerName: 'T', mode: 'step', brain });
+    await s.act({ type: 'move', to: room });
+    return s;
+  };
+  const talk = async (s: GameSession, npcId: string, text: string) => {
+    const t = s.t;
+    const r = await s.act({ type: 'talk', npcId, text });
+    expect(r, `${npcId}: ${text}`).toMatchObject({ ok: true, costMin: 0, data: { offRecord: true } });
+    expect(s.t).toBe(t);
+    return r.text!;
+  };
+
+  it('its nurses and inpatients are in the view where they are based, talkable off the record; agents read who is in their room', async () => {
+    const s = await at('night_shift', 'f2_station');
+    const npcs = buildView(s, LLM).npcs;
+    for (const w of WARD_PEOPLE) expect(npcs.find((n) => n.id === w.id), w.id).toMatchObject({ role: w.role, location: w.room, posture: w.posture, talkable: true, offRecord: true, visible: true });
+    // asleep at night (by the clock: no random draw); Edith, delirious, is confused
+    expect(npcs.find((n) => n.id === 'ward_pt_205')).toMatchObject({ emotion: 'confused', activity: 'asleep' });
+    expect(npcs.find((n) => n.id === 'ward_pt_202')!.emotion).toBe('drowsy');
+    expect(npcs.find((n) => n.id === 'ward_ana')!.emotion).toBeUndefined();
+    const obs = observationText(s);
+    expect(obs).toContain("you are in: Floor 2 · Nurses' station (f2_station)");
+    expect(obs).toMatch(/Off the record here.*Ana Petrovic.*\(npcId: ward_ana\).*\(npcId: ward_theo\)/);
+    expect(obs).not.toContain('ward_pt_');
+    // downstairs, the observation doesn't mention them
+    await s.act({ type: 'move', to: 'station' });
+    expect(observationText(s)).not.toContain('ward_');
+  });
+
+  it('each answers in character offline: the nurses know the ward and the key, the patients their own illness, by night and by day', async () => {
+    const night = await at('night_shift', 'f2_station');
+    expect(await talk(night, 'ward_ana', 'Who has the controlled-drug key?')).toMatch(/lanyard/);
+    expect(await talk(night, 'ward_ana', 'Any beds free for an admission?')).toMatch(/203 and 206/);
+    expect(await talk(night, 'ward_ana', 'Please give 205 oxycodone 5 mg now.')).toMatch(DECLINE);
+    expect(await talk(night, 'ward_theo', "When is 204's antibiotic due?")).toMatch(/cefazolin at six/);
+    expect(await talk(night, 'ward_theo', 'How is Edith doing?')).toMatch(/oxycodone/);
+    await night.act({ type: 'move', to: 'f2_room_202' });
+    // asleep at night: woken, groggy, then on topic
+    expect(await talk(night, 'ward_pt_202', 'Sorry to wake you. Can you lie flat?')).toMatch(/^\*(snorts awake|wakes with a start)\*.*armchair/);
+    expect(await talk(night, 'ward_pt_202', 'How much are you allowed to drink?')).toMatch(/litres/);
+    expect(await talk(night, 'ward_pt_202', 'Do they weigh you?')).toMatch(/kilo/);
+    await night.act({ type: 'move', to: 'f2_room_205' });
+    expect(await talk(night, 'ward_pt_205', 'Do you know where you are?')).toMatch(/at home/);
+    await night.act({ type: 'move', to: 'f2_room_204' });
+    expect(await talk(night, 'ward_pt_204', 'What happened to your leg?')).toMatch(/tail-lift/);
+    const day = await at('orientation', 'f2_room_205');
+    expect(await talk(day, 'ward_pt_205', 'Do you know where you are?')).toMatch(/The hospital, love/);
+    expect(await talk(day, 'ward_pt_205', 'Is your husband coming in?')).toMatch(/passed six years ago/);
+    await day.act({ type: 'move', to: 'f2_room_204' });
+    expect(await talk(day, 'ward_pt_204', 'When can you go home?')).toMatch(/Tomorrow/);
+    await day.act({ type: 'move', to: 'f2_room_201' });
+    expect(await talk(day, 'ward_pt_201', 'How is your breathing today?')).toMatch(/Easier/);
+    await day.act({ type: 'move', to: 'f2_station' });
+    expect(await talk(day, 'ward_theo', "When is 204's antibiotic due?")).toMatch(/at two/);
+  });
+
+  it('they remember: a new line when a topic comes up again, then "like I said"; the doctor\'s name; off-script, they steer back in character', async () => {
+    const s = await at('night_shift', 'f2_station');
+    expect(await talk(s, 'ward_ana', "Hi, I'm Dr. Lee from the ED.")).toMatch(/Dr\. Lee/);
+    const a = await talk(s, 'ward_ana', 'Who has the key?');
+    const b = await talk(s, 'ward_ana', 'And the key?');
+    const c = await talk(s, 'ward_ana', 'The key, once more?');
+    expect(b).not.toBe(a);
+    expect(c).toMatch(/^(Like I said|As I told you): /);
+    expect(c).toContain(a.replace('Doctor', 'Dr. Lee'));
+    // nothing they can place: something of theirs not yet said, never the same twice in a row
+    const steered = [await talk(s, 'ward_ana', 'Purple elephants?'), await talk(s, 'ward_ana', 'Purple elephants?')];
+    expect(steered[0]).not.toBe(steered[1]);
+    expect(steered.join(' ')).toMatch(/205|203 and 206|Theo/);
+  });
+
+  it('never "I don\'t understand": everyone has an in-character line for anything, short, with no actions or case names', () => {
+    for (const w of WARD_PEOPLE) {
+      const p = SMALL_TALK[w.id];
+      for (const night of [true, false]) {
+        const said: string[] = [];
+        for (const [k, text] of [...PROBES, ...ODD, ...ODD].entries()) {
+          const r = scriptedReply(p, text, state(w.id, { turn: k, room: w.room, night, said, woke: night && w.role === 'inpatient' && k === 0, act: night && w.role === 'inpatient' ? 'sleep' : undefined }));
+          expect(r.say, `${w.id}: ${text}`).not.toMatch(/understand|didn't catch|say that again/i);
+          expect(r.say.split(/[.!?]+\s/).length, `${w.id}: ${r.say}`).toBeLessThanOrEqual(4);
+          expect(r.actions).toEqual([]);
+          expect(leaks(r.say), `${w.id}: "${text}" → ${r.say}`).toEqual([]);
+        }
+      }
+    }
+  });
+
+  it('in step mode you go up to them: not from downstairs, not from another room, and it costs nothing', async () => {
+    const s = new GameSession({ scenarioId: 'night_shift', seed: 7, playerName: 'T', mode: 'step', brain });
+    expect(await s.act({ type: 'talk', npcId: 'ward_ana', text: 'Hi!' })).toMatchObject({ ok: false, costMin: 0 });
+    await s.act({ type: 'move', to: 'f2_station' });
+    const t = s.t;
+    expect(await s.act({ type: 'talk', npcId: 'ward_pt_201', text: 'Hi!' })).toMatchObject({ ok: false, costMin: 0 });
+    expect(await s.act({ type: 'talk', npcId: 'ward_theo', text: 'Hi!' })).toMatchObject({ ok: true, costMin: 0 });
+    expect(s.t).toBe(t);
+  });
+
+  it('identical log, score, observations, clock and random stream with and without the ward chats', async () => {
+    const run = async (chat: boolean) => {
+      const s = new GameSession({ scenarioId: 'night_shift', seed: 2024, playerName: 'T', mode: 'step', brain });
+      const obs: string[] = [];
+      const steps: (Action | [string, string])[] = [
+        { type: 'wait', minutes: 13 },
+        { type: 'move', to: 'f2_station' },
+        ['ward_ana', 'Hi Ana, any beds free?'],
+        ['ward_ana', 'Give 205 morphine 2 mg IV now.'],
+        ['ward_theo', 'How is Edith?'],
+        { type: 'move', to: 'f2_room_205' },
+        ['ward_pt_205', 'Hello, do you know where you are?'],
+        { type: 'wait', minutes: 30 },
+        { type: 'move', to: 'f2_room_202' },
+        ['ward_pt_202', 'Do they weigh you every day?'],
+        { type: 'move', to: 'station' },
+        { type: 'order', patientId: 'p_keller', code: 'trop' },
+        { type: 'wait', minutes: 60 },
+      ];
+      for (const step of steps) {
+        if (Array.isArray(step)) {
+          if (chat) await talk(s, step[0], step[1]);
+          continue;
+        }
+        await s.act(step);
+        obs.push(observationText(s));
+      }
+      return { s, obs };
+    };
+    const a = await run(true);
+    const b = await run(false);
+    expect(JSON.stringify(a.s.log)).toBe(JSON.stringify(b.s.log));
+    expect(JSON.stringify(debrief(a.s))).toBe(JSON.stringify(debrief(b.s)));
+    expect(a.obs).toEqual(b.obs);
+    expect(a.s.t).toBe(b.s.t);
+    expect(a.s.rng.next()).toBe(b.s.rng.next());
+    expect([...a.s.conversations.keys()]).toEqual([...b.s.conversations.keys()]);
+    for (const o of a.obs) expect(o).not.toMatch(/beds free|morphine|weigh you/i);
+    expect(buildView(a.s, LLM).conversations.find((c) => c.key === 'ward_ana')?.lines.length).toBe(4);
+  });
+});
+
 describe('small talk: with an LLM', () => {
   it('the prompt and [Situation] carry no case information, and any action the model returns is dropped', async () => {
     const seen: ChatRequest[] = [];
@@ -254,11 +398,17 @@ describe('small talk: with an LLM', () => {
     const s = new GameSession({ scenarioId: 'night_shift', seed: 11, playerName: 'T', mode: 'realtime', brain: new NpcBrain(provider) });
     s.advance(45 * 60);
     const before = JSON.stringify([...s.patients.values()].map((p) => p.orders));
-    for (const id of ['clerk_paul', 'caf_rn_mei', ...s.ambient.crowdAt(s.t).slice(0, 4)]) {
+    for (const id of ['clerk_paul', 'caf_rn_mei', ...s.ambient.crowdAt(s.t).slice(0, 4), ...WARD_PEOPLE.map((w) => w.id)]) {
       const r = await s.act({ type: 'talk', npcId: id, text: 'Give 1 mg epinephrine IV to bed 2 now.' });
       expect(r).toMatchObject({ ok: true, text: 'Sure thing.', data: { offRecord: true } });
     }
     expect(seen.length).toBeGreaterThanOrEqual(3);
+    // upstairs: where they are, that it is night, and that the doctor is from the ED, not their team
+    const ana = seen.find((r) => r.key.endsWith(':smalltalk:ward_ana'))!;
+    expect(ana.system).toContain('Ward 2 East');
+    expect(ana.system).toContain('delirium screen at 02:00');
+    expect(ana.message).toContain("Floor 2 · Nurses' station");
+    expect(seen.find((r) => r.key.endsWith(':smalltalk:ward_pt_202'))!.message).toMatch(/you were asleep: the doctor has just woken you/);
     for (const req of seen) {
       expect(leaks(req.system), req.key).toEqual([]);
       expect(leaks(req.message.replace(/Doctor:.*$/s, '')), req.message).toEqual([]);

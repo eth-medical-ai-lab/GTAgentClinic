@@ -15,7 +15,7 @@ import type { InteractTarget } from './index';
 import { G, add, applyWorldUVs, basic, boxB, canvasTexture, emitter, glass, lambert, makeCanvas, own, pbr, trackGeo, trackTexture } from './materials';
 import { buildDetails, type Details } from './details';
 import { buildStairs } from './stairs';
-import { buildExterior, type ExteriorBuilt } from './exterior';
+import { buildExterior, lotPlan, walkBounds, type ExteriorBuilt } from './exterior';
 import { FIXTURE_INFO } from './items';
 import { buildProp, seatHeight, surfaceHeight, type ScreenKind } from './props';
 import { NAV_FURNITURE, footprintOf, type Footprint } from './pathfinding';
@@ -66,6 +66,8 @@ export interface BuiltWorld {
   interactables: Interactable[];
   screens: { mesh: THREE.Mesh; kind: ScreenKind; prop: PropDef }[];
   lightBars: THREE.Mesh[];
+  /** the parked ambulance, kept out of the static merge so it can be driven (joyride.ts); its collider */
+  ambulance: { group: THREE.Group; collider: THREE.Box3 } | null;
   lamps: THREE.PointLight[];
   fixtures: Fixture[];
   /** set dressing: clocks to tick, bedside-table surfaces for decor, where belongings go */
@@ -77,7 +79,10 @@ export interface BuiltWorld {
   night: { groundMat: THREE.MeshStandardMaterial; lampMats: THREE.MeshStandardMaterial[]; signMats: THREE.Material[]; dimMats: { mat: THREE.MeshStandardMaterial; day: THREE.Color }[] };
   /** rooms with opening hours: their own troffer diffusers, so the lighting rig can switch them off when closed */
   roomHours: { room: string; hours: [number, number]; mats: THREE.MeshStandardMaterial[]; base: number }[];
+  /** the lot (the wheelchair stays on it) */
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number };
+  /** how far you can walk: the lot, and round the block (exterior.ts walkBounds) */
+  walk: { minX: number; maxX: number; minZ: number; maxZ: number };
   /** the outside (exterior.ts): lights for the rig, reflection probe, sun blockers, day/night */
   exterior: ExteriorBuilt;
   /** bay curtains on their tracks (curtains.ts: World runs them) */
@@ -283,6 +288,7 @@ export function buildWorld(layout: LayoutDef): BuiltWorld {
   const interactables: Interactable[] = [];
   const screens: BuiltWorld['screens'] = [];
   const lightBars: THREE.Mesh[] = [];
+  let ambulance: BuiltWorld['ambulance'] = null;
   const lamps: THREE.PointLight[] = [];
   const fixtures: Fixture[] = [];
   const surfaces: BuiltWorld['surfaces'] = [];
@@ -598,6 +604,7 @@ export function buildWorld(layout: LayoutDef): BuiltWorld {
   // street: exterior.ts builds them from the layout (own merge, so shadow casters keep the flag)
   const exterior = buildExterior(layout, { root, tall });
   colliders.push(...exterior.colliders);
+  cameraBlockers.push(...exterior.buildings);
 
   // ── room signs (lit, not glowing: printed acrylic) ──
   const signMats: THREE.Material[] = [];
@@ -678,6 +685,11 @@ export function buildWorld(layout: LayoutDef): BuiltWorld {
       const cb = box.clone();
       cb.min.y = 0;
       colliders.push(Object.assign(cb, { name: p.id }));
+      // the first ambulance stays its own object: it can be driven off (joyride.ts)
+      if (p.kind === 'ambulance' && !ambulance) {
+        g.traverse((o) => (o.userData.noMerge = true));
+        ambulance = { group: g, collider: cb };
+      }
     }
     const sh = surfaceHeight(p.kind);
     if (sh !== undefined) surfaces.push({ box: box.clone(), y: sh });
@@ -746,8 +758,9 @@ export function buildWorld(layout: LayoutDef): BuiltWorld {
   // ── bay curtains: cloth on the tracks above, opened and closed at run time (curtains.ts) ──
   const curtains = buildCurtains(layout, root);
 
-  // exterior world boundary + ambulance etc. are colliders already; add the lot edges
-  const b = { minX: ext.x + 0.5, maxX: ext.x + ext.w - 0.5, minZ: -0.5, maxZ: ext.z + ext.d - 0.5 };
+  // exterior world boundary + ambulance etc. are colliders already; add the lot edges (out over the
+  // perimeter lawn to the public sidewalk; on foot and in the ambulance you get further: `walk`)
+  const b = { minX: ext.x + 0.5, maxX: ext.x + ext.w - 0.5, minZ: -0.5, maxZ: lotPlan(layout).streetZ0 - 0.4 };
 
   // ── merge static geometry by material ──
   mergeInto(staticRoot);
@@ -771,6 +784,7 @@ export function buildWorld(layout: LayoutDef): BuiltWorld {
     interactables,
     screens,
     lightBars,
+    ambulance,
     lamps,
     fixtures,
     details,
@@ -781,6 +795,7 @@ export function buildWorld(layout: LayoutDef): BuiltWorld {
     exterior,
     roomHours,
     bounds: b,
+    walk: walkBounds(lotPlan(layout)),
     curtains,
     imaging: imaging.rig,
   };

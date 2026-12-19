@@ -59,6 +59,8 @@ export class Reach {
     const have = this.hands[side];
     if (have) return have;
     const hand = new THREE.Group();
+    // (named for the tests: cabinets.ts measures it against a door it closes)
+    hand.name = `fp-hand-${side}`;
     const m = side === 'R' ? 1 : -1;
     const s = lambert(this.skin, { roughness: 0.62 });
     const coat = lambert('#f1f2f0', { roughness: 0.8 });

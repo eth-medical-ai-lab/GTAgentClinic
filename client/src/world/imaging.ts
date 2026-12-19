@@ -112,6 +112,10 @@ function officeChair(g: THREE.Object3D, x: number, z: number, ry: number, color 
   const mesh = C.fabric(color);
   rb(c, 0.5, 0.075, 0.48, 0.03, mesh, 0, 0.405, 0.02);
   rb(c, 0.46, 0.5, 0.06, 0.04, mesh, 0, 0.56, -0.24);
+  // tilt mechanism and the spine that carries the backrest (the back no longer floats over the seat)
+  rb(c, 0.24, 0.045, 0.24, 0.01, C.black(), 0, 0.36, 0);
+  tube(c, [[0, 0.375, -0.08], [0, 0.37, -0.2], [0, 0.405, -0.27], [0, 0.52, -0.287], [0, 0.76, -0.284]], 0.017, C.black(), 20, 8);
+  rb(c, 0.09, 0.2, 0.018, 0.006, C.black(), 0, 0.58, -0.276);
   for (const s of [-1, 1]) {
     rb(c, 0.04, 0.2, 0.05, 0.015, C.black(), s * 0.27, 0.41, 0.05);
     rb(c, 0.07, 0.025, 0.26, 0.012, C.black(), s * 0.27, 0.61, 0.05);

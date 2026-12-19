@@ -788,6 +788,11 @@ export class ImagingLife {
     return null;
   }
 
+  /** a radiographer within r of (x, z), or on the way to sit there (amenities.ts: the console's chair is taken) */
+  occupies(x: number, z: number, r: number): boolean {
+    return this.techs.some((t) => Math.hypot(t.pos.x - x, t.pos.y - z) < r || (!!t.path && t.dest.sit && Math.hypot(t.dest.x - x, t.dest.z - z) < r));
+  }
+
   /** tests (__acWorld.imaging()): each suite's study, step, couch, tube and lights; the radiographers */
   debug() {
     const ct = this.d.rig.ct;

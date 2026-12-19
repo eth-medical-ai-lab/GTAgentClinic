@@ -54,7 +54,7 @@ export interface Floors {
   ceilingAt(x: number, z: number): number | null;
   /** location id for the HUD / server */
   roomAt(x: number, z: number): string;
-  /** the nav grid of your storey when it isn't the ground floor's */
+  /** the nav grid of your storey when it isn't the ground floor's (for your own routes: round the open stair door's leaf) */
   navFor(): NavGrid | null;
   /** a ground-floor NPC at (x, z) that isn't drawn from where you are */
   hideNpc(x: number, z: number): boolean;
@@ -94,6 +94,8 @@ export function createFloors(scene: THREE.Scene, layout: LayoutDef, built: Built
   scene.add(root);
   const ups: UpperBuilt[] = [];
   const navs = new Map<number, NavGrid>();
+  /** the same, for your own click routes (navFor) */
+  const playerNavs = new Map<number, NavGrid>();
   const W = layout.width;
   const D = layout.depth;
 
@@ -125,11 +127,11 @@ export function createFloors(scene: THREE.Scene, layout: LayoutDef, built: Built
     add_.occluders.push(...rig.occluders);
     add_.interactables.push(...rig.interactables);
     for (const l of rig.lights) root.add(l);
-    // the cars are behind the north wall: let the player in there, and keep everyone else out of the
-    // strip behind the building on either side of the hoistway
+    // the cars are behind the north wall: let the player in there, and keep everyone else on their side
+    // of that wall, indoors and out (you can walk along it on the grass behind the building)
     const sh = shaftExtent(bankDef);
     built.bounds.minZ = Math.min(built.bounds.minZ, sh.z0 + 0.15);
-    for (const [x0, x1] of [[-40, sh.x0], [sh.x1, W + 40]]) add_.colliders.push(new THREE.Box3(new THREE.Vector3(x0, -1, sh.z0 - 3), new THREE.Vector3(x1, 40, -0.13)));
+    for (const [x0, x1] of [[-0.24, sh.x0], [sh.x1, W + 0.24]]) add_.colliders.push(new THREE.Box3(new THREE.Vector3(x0, -1, -0.24), new THREE.Vector3(x1, 40, -0.13)));
     // NPCs downstairs don't ride (yet): to their nav grid the entrances are shut
     for (const c of bankDef.cars) groundBlockers.push(new THREE.Box3(new THREE.Vector3(c.x - 0.75, 0, sh.z0), new THREE.Vector3(c.x + 0.75, 2.3, 0.06)));
   }
@@ -223,12 +225,21 @@ export function createFloors(scene: THREE.Scene, layout: LayoutDef, built: Built
       for (const L of levels) {
         const o = L.outline;
         const solid = built.colliders.filter((b) => b.max.y > L.y + 0.3 && b.min.y < L.y + 1.8 && b.max.x > o.x - 1 && b.min.x < o.x + o.w + 1 && b.max.z > o.z - 4 && b.min.z < o.z + o.d + 1);
-        navs.set(L.index, new NavGrid(solid, { minX: o.x - 1, maxX: o.x + o.w + 1, minZ: o.z - 3.2, maxZ: o.z + o.d + 1 }));
+        const bounds = { minX: o.x - 1, maxX: o.x + o.w + 1, minZ: o.z - 3.2, maxZ: o.z + o.d + 1 };
+        navs.set(L.index, new NavGrid(solid, bounds));
+        // your click routes also go round where the stair door's leaf stands open (NPCs' don't need to:
+        // it opens only for you)
+        if (fireDoor && L === L1) {
+          const mine = new NavGrid(solid, bounds);
+          mine.addBlockers([fireDoor.navBlock], 0);
+          playerNavs.set(L.index, mine);
+        }
       }
-      // the stair door is solid while shut (a dynamic box, so not in the nav grids)
-      if (fireDoor) built.colliders.push(fireDoor.collider);
+      // the stair door is solid, shut or open (dynamic boxes, so not in the nav grids: the open leaf's place is in yours)
+      if (fireDoor) built.colliders.push(...fireDoor.colliders);
       if (L1) ward = new Ward(scene, L1, navs.get(L1.index)!, deps.labels, built.occluders);
-      // the ward's patients: E goes to the bedside (no tablet up here: care.ts turns you to them)
+      // the ward's patients, by their beds: E opens the tablet to talk to them (World relabels and routes it when
+      // the server has them: server/npc/smalltalk.ts); without, it just goes to the bedside (care.ts turns you to them)
       for (const p of ward?.patients() ?? []) {
         const along = Math.abs(Math.sin(p.yaw)) > 0.5;
         const box = new THREE.Box3(new THREE.Vector3(p.x - (along ? 0.95 : 0.45), L1.y + 0.3, p.z - (along ? 0.45 : 0.95)), new THREE.Vector3(p.x + (along ? 0.95 : 0.45), L1.y + 1.05, p.z + (along ? 0.45 : 0.95)));
@@ -270,7 +281,7 @@ export function createFloors(scene: THREE.Scene, layout: LayoutDef, built: Built
       return roomAtLevel(layout, x, z, viewLevel)?.id ?? 'exterior';
     },
     navFor() {
-      return viewLevel > 0 ? (navs.get(viewLevel) ?? null) : null;
+      return viewLevel > 0 ? (playerNavs.get(viewLevel) ?? navs.get(viewLevel) ?? null) : null;
     },
     hideNpc(x, z) {
       // everyone downstairs is indoors under the roof or the slab: only the cutaway shows the ED's dollhouse
@@ -351,7 +362,7 @@ export function createFloors(scene: THREE.Scene, layout: LayoutDef, built: Built
         });
         for (const l of rig.lights) l.visible = Math.abs(l.position.y - (fy + 2.2)) < 2.6;
       }
-      fireDoor?.update(dt, px, pz, py, vel.x, vel.y);
+      if (fireDoor?.update(dt, px, pz, py, vel.x, vel.y)) c.settle();
       for (const up of ups) for (const d of up.swingDoors) d.update(dt, px, pz);
       for (const up of ups) for (const nl of up.nightLights) {
         const on = night && viewLevel === up.level.index;
@@ -413,7 +424,8 @@ function slabRects(L: LevelDef): Rect[] {
  * Stair 1's fire door at Level 2 (in the core's east wall, opening into the lobby): a red steel
  * leaf with a wired-glass vision panel and a push bar, on a closer. It swings open as you come up
  * to it from either side and closes behind you, so the landing is never a dead end and the ward's
- * light doesn't spill down the stairwell.
+ * light doesn't spill down the stairwell. The leaf is solid all through its swing: open, it stands out
+ * into the lobby and you walk round it, not through it.
  */
 function buildFireDoor(root: THREE.Group, layout: LayoutDef, L: LevelDef | undefined) {
   const stairs = layout.rooms.find((r) => r.id === 'stairs');
@@ -463,38 +475,126 @@ function buildFireDoor(root: THREE.Group, layout: LayoutDef, L: LevelDef | undef
   add(hinge, G.plane(0.42, 0.28), sign(['STAIR 1', 'Exit · Level 1', 'Fire door — keep closed'], '#0d7a3a'), 0.0255, 1.6, 0.3, 0, Math.PI / 2, 0);
   // threshold plate through the double wall
   add(group, G.box(0.36, 0.01, w), pbr('steel', { tile: 0.5, roughness: 0.6 }), x + 0.0, Y + 0.004, z0 + w / 2);
-  const box = new THREE.Box3(new THREE.Vector3(x - 0.14, Y, z0), new THREE.Vector3(x + 0.14, Y + 2.25, z0 + w));
+  // The frame's stop, on the stair side of the leaf: the shut leaf closes against it all round. The leaf
+  // hangs in the lobby wall's frame, which is Floor 2's and hidden from the lower stairs (floors.ts
+  // applyVisibility); without its own stop the lobby showed through slits at the leaf's edges and head
+  // until you were near the top. From the stair jamb's face (x + 0.025) to the leaf's (x + 0.0775), 3–5 cm
+  // proud of the jambs and the head, overlapping the leaf's edges by 1.5–3.5 cm. (Clear of its swing: the
+  // leaf turns about its lobby-side hinge, away from the stop.)
+  {
+    const frame = lambert('#c4cbd0', { roughness: 0.38, metalness: 0.35 }); // builder.ts frameMat
+    const sx0 = x + 0.024;
+    const sx1 = x + 0.077;
+    const sxm = (sx0 + sx1) / 2;
+    const depth = sx1 - sx0;
+    // up into the head (builder.ts: 0.07 m centred on DOOR_H, its underside 2.215 m)
+    const top = 2.225;
+    const head = 2.165;
+    add(group, G.box(depth, top, 0.075), frame, sxm, Y + top / 2, z0 + 0.0375);
+    add(group, G.box(depth, top, 0.065), frame, sxm, Y + top / 2, z0 + w - 0.0325);
+    add(group, G.box(depth, top - head, w - 0.14), frame, sxm, Y + (top + head) / 2, z0 + w / 2);
+  }
+  // What is solid: shut (and nearly), the doorway itself; and the leaf wherever it is in its swing, as
+  // a chain of short boxes along it that turn with it (boxes can't turn: a few short ones follow a
+  // slanting leaf closely). Each box is as thick as the leaf, and its push bars past the hinge end.
+  const plug = new THREE.Box3(new THREE.Vector3(x - 0.14, Y, z0), new THREE.Vector3(x + 0.14, Y + 2.25, z0 + w));
   const OFF = new THREE.Vector3(1e6, -1e6, 1e6);
-  const collider = box.clone();
+  const hx = x + 0.1;
+  const hz = z0 + 0.04;
+  const SEGS = 6;
+  const segs = Array.from({ length: SEGS }, () => new THREE.Box3());
+  const plugBox = plug.clone();
+  const colliders = [plugBox, ...segs];
+  /** the leaf's box from lz0 to lz1 (m along it from the hinge) at angle a */
+  const segAt = (a: number, i: number, out: THREE.Box3) => {
+    const l0 = (lw * i) / SEGS;
+    const l1 = (lw * (i + 1)) / SEGS;
+    const pad = l1 > 0.2 ? 0.085 : 0.03;
+    const sx = Math.sin(a);
+    const cz = Math.cos(a);
+    out.min.set(hx + Math.min(sx * l0, sx * l1) - pad, Y, hz + Math.min(cz * l0, cz * l1) - pad);
+    out.max.set(hx + Math.max(sx * l0, sx * l1) + pad, Y + 2.2, hz + Math.max(cz * l0, cz * l1) + pad);
+    return out;
+  };
+  // a body (the controller's 0.3 m) a centimetre or more into a box: where the leaf would come onto you
+  const R = 0.3;
+  const into = (b: THREE.Box3, px: number, pz: number) => {
+    const dx = px - Math.max(b.min.x, Math.min(px, b.max.x));
+    const dz = pz - Math.max(b.min.z, Math.min(pz, b.max.z));
+    return dx * dx + dz * dz < (R - 0.01) * (R - 0.01);
+  };
+  const OPEN = 1.5;
+  // click routes keep out of where the open leaf stands (lobby side, out past its tip): the walk round
+  // it, not into it (the nav grid's 35 cm cells whose centres are in this box; the doorway stays open)
+  const tipX = hx + Math.sin(OPEN) * lw;
+  const navBlock = new THREE.Box3(new THREE.Vector3(x + 0.2, Y, hz - 0.085 - 0.15), new THREE.Vector3(tipX + 0.25, Y + 2.2, hz + Math.cos(OPEN) * lw + 0.085 + 0.15));
   let angle = 0;
   let wantOpenUntil = 0;
   let wasOpen = false;
   const center = new THREE.Vector3(x, Y + 1, z0 + w / 2);
+  const tmpBox = new THREE.Box3();
+  const me = new THREE.Vector3();
   return {
     group,
-    collider,
+    colliders,
+    navBlock,
     angle: () => Math.round(angle * 100) / 100,
-    update(dt: number, px: number, pz: number, py: number, vx = 0, vz = 0) {
+    /** true when you overlap the standing leaf: settle the controller against it */
+    update(dt: number, px: number, pz: number, py: number, vx = 0, vz = 0): boolean {
       const now = performance.now() / 1000;
       // it opens for someone going through it, not for walking past it in the lobby: in line with the
-      // opening, within 1.4 m of it and walking at it, or already in the doorway (on the way through)
+      // opening, walking at it and near enough that it is open by the time you get to its swing (1.4 m,
+      // more at a run), or already in the doorway (on the way through)
       const along = pz - center.z;
       const across = px - x; // + on the lobby side, − in the stair core
-      const inLine = Math.abs(py - Y) < 0.8 && Math.abs(along) < w / 2 + 0.25;
+      const here = Math.abs(py - Y) < 0.8;
+      const inLine = here && Math.abs(along) < w / 2 + 0.25;
       const toward = across > 0 ? -vx : vx;
-      const coming = inLine && Math.abs(across) < 1.4 && toward > 0.25 && Math.abs(vz) < toward * 1.5;
+      const coming = inLine && Math.abs(across) < Math.max(1.4, 1.25 + toward * 0.5) && toward > 0.25 && Math.abs(vz) < toward * 1.5;
       const inDoorway = inLine && Math.abs(across) < 0.45;
-      if (coming || inDoorway) wantOpenUntil = now + 1.2;
-      const target = now < wantOpenUntil ? 1.5 : 0;
+      // standing where it would shut on you (in the lobby, in its swing): it waits
+      let inSwing = false;
+      // (the arc still to sweep: not where it stands now, so leaning on its far side doesn't hold it)
+      me.set(px, Y + 1, pz);
+      if (here && angle > 0.05) for (let a = 0; a < angle - 0.1 && !inSwing; a += 0.1) for (let i = 0; i < SEGS && !inSwing; i++) inSwing = segAt(a, i, tmpBox).distanceToPoint(me) < R + 0.02;
+      if (coming || inDoorway || inSwing) wantOpenUntil = Math.max(wantOpenUntil, now + (inSwing && !coming && !inDoorway ? 0.3 : 1.2));
+      const target = now < wantOpenUntil ? OPEN : 0;
       const speed = target > angle ? 3.2 : 1.6; // opens briskly, the closer brings it back slower
-      angle = target > angle ? Math.min(target, angle + dt * speed) : Math.max(target, angle - dt * speed);
+      let next = target > angle ? Math.min(target, angle + dt * speed) : Math.max(target, angle - dt * speed);
+      // shutting onto you, it stops and waits (the swing check above normally holds it open first)
+      if (here && next < angle) {
+        let hit = false;
+        for (let i = 0; i < SEGS && !hit; i++) hit = into(segAt(next, i, tmpBox), px, pz);
+        if (hit) next = angle;
+      }
+      const opening = next > angle;
+      angle = next;
       hinge.rotation.y = angle;
-      // solid while (almost) shut
-      if (angle < 0.5) collider.copy(box);
-      else collider.set(OFF, OFF);
+      // the doorway is solid while the leaf is (almost) in it, unless you stand in it
+      if (angle < 0.5 && !(here && into(plug, px, pz))) plugBox.copy(plug);
+      else plugBox.set(OFF, OFF);
+      // The leaf is solid wherever it stands. Only while it swings open onto you does it pass through you
+      // (it swings out into the lobby, toward you: pushing you ahead of it would carry you round behind it,
+      // away from the doorway). Once it stops, you are put out on the side of it you stand on (the caller
+      // settles you), so you can't walk on through it. (Its boxes used to stay off for as long as you
+      // overlapped them, and you could.)
+      // (shut, the doorway's box is the leaf: its push bars would hold you off further than the
+      // doorway's reach, where walking into it opens it)
+      let settle = false;
+      for (let i = 0; i < SEGS; i++) {
+        if (angle < 0.05) {
+          segs[i].set(OFF, OFF);
+          continue;
+        }
+        segAt(angle, i, segs[i]);
+        if (!here || !into(segs[i], px, pz)) continue;
+        if (opening) segs[i].set(OFF, OFF);
+        else settle = true;
+      }
       const open = angle > 0.05;
       if (wasOpen && !open) playSound('door.close', { at: { x: center.x, y: Y + 1.2, z: center.z }, gain: 0.7, range: 16 });
       wasOpen = open;
+      return settle;
     },
   };
 }

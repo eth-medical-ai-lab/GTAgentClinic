@@ -47,6 +47,8 @@ export interface Gesture {
   readonly done: boolean;
   /** move the target while the hand is on it (a curtain's edge sliding along under the fingers) */
   retarget(at: THREE.Vector3): void;
+  /** let go now, the press made (a door swinging on out of reach): the hand comes back from where it is */
+  release(): void;
 }
 
 /** the target ends ~10° to the reaching arm's side of straight ahead */
@@ -102,6 +104,9 @@ class Live implements Gesture {
   ) {}
   retarget(at: THREE.Vector3) {
     this.owner.retargeted(this, at);
+  }
+  release() {
+    this.owner.letGo(this);
   }
 }
 
@@ -220,6 +225,11 @@ export class PlayerGestures {
     g.done = true;
     this.last = g;
     this.g = null;
+  }
+
+  /** (Gesture.release) let go early: the hand comes straight back, the body still turned to where it was until it is */
+  letGo(g: Live) {
+    if (this.g === g && !g.turning) this.reach.release();
   }
 
   /** (Gesture.retarget) the hand follows the target until it lets go; coming back it comes from where it let go */

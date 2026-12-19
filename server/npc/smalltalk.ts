@@ -1,8 +1,8 @@
 /**
  * Off-the-record small talk. Everyone who walks around and isn't part of a case can be stopped for a
  * word: the waiting-room crowd and its stand-in triage nurse (sim/ambient.ts), registration, security,
- * housekeeping, the shift's seated visitors, the cafeteria and the outpatient clinic. Who they are:
- * content/smalltalk.ts.
+ * housekeeping, the shift's seated visitors, the cafeteria, the outpatient clinic, and Ward 2 East
+ * upstairs (its nurses and inpatients: shared/floors.ts WARD_PEOPLE). Who they are: content/smalltalk.ts.
  *
  * Off the record:
  *  - their conversations live here (one map per session), never in session.conversations, whose
@@ -11,11 +11,15 @@
  *    session's random stream (the scripted replies vary by a hash of who and which turn)
  *  - nobody here knows anything about the patients on the board: the prompt and the [Situation]
  *    carry no case information, and nobody takes clinical orders (no actions at all)
- * views.ts marks them talkable (offRecord) and shows their conversations (markSmallTalk).
+ *  - Ward 2 East's people are where shared/floors.ts bases them (the nurses at the station, each
+ *    patient in bed, asleep at night): by the clock alone, never the random stream
+ * views.ts adds the ward's people (wardViews), marks everyone talkable (offRecord) and shows their
+ * conversations (markSmallTalk).
  */
 import { FLOAT_RN, PERSONAS } from '../../content/ambient';
 import { radioClue } from '../../shared/nightRadio';
-import { DEFAULT_LINES, DIRECTIONS, SMALL_TALK, STAFF_COFFEE, type Area, type Place, type SmallTalkIntent, type SmallTalkPersona } from '../../content/smalltalk';
+import { DEFAULT_LINES, DIRECTIONS, SMALL_TALK, STAFF_COFFEE, type Area, type Place, type SmallTalkIntent, type SmallTalkPersona, type SmallTalkTopic } from '../../content/smalltalk';
+import { locationLabel, upperRoom, WARD_PEOPLE, wardPerson, type WardPerson } from '../../shared/floors';
 import type { ActionResult, AmbientProp, ChatLine, Emotion, LocationId, NpcView, Posture } from '../../shared/types';
 import type { Conversation, GameSession } from '../sim/session';
 import type { NpcReply } from './brain';
@@ -25,6 +29,8 @@ const HOSPITAL = 'Grand Therapies Medical Center';
 const SCHEMA = schemaFor({ factIds: [], counselIds: [], actionIds: [] });
 
 const convs = new WeakMap<GameSession, Map<string, Conversation>>();
+/** what the scripted replies remember of each conversation: topics said, the doctor's name */
+const memory = new WeakMap<Conversation, { said: string[]; drName?: string }>();
 
 /** someone off the record (here or not): the roster minus anyone the gameplay talks to */
 export function isSmallTalk(s: GameSession, npcId: string): boolean {
@@ -49,6 +55,8 @@ function ambientViews(s: GameSession): NpcView[] {
 }
 
 function presence(s: GameSession, npcId: string, crowd: NpcView[]): Here | null {
+  const ward = wardPerson(npcId);
+  if (ward) return wardPresence(s, ward);
   const st = s.staff.get(npcId);
   if (st) {
     // the ambient plan dresses some of them (security, the clerk, the seated visitors) while they're at home
@@ -60,6 +68,13 @@ function presence(s: GameSession, npcId: string, crowd: NpcView[]): Here | null 
   if (!PERSONAS[npcId] && npcId !== FLOAT_RN.id) return null;
   const v = crowd.find((n) => n.id === npcId);
   return v ? { room: v.location, posture: v.posture, act: v.ambient?.act, props: v.ambient?.props, urgent: v.ambient?.urgent, emotion: v.emotion } : null;
+}
+
+/** Ward 2 East (on maps that have it): at their base; a patient is asleep at night */
+function wardPresence(s: GameSession, w: WardPerson): Here | null {
+  if (!upperRoom(s.layout, w.room)) return null;
+  const asleep = w.role === 'inpatient' && isNight(s);
+  return { room: w.room, posture: w.posture, act: asleep ? 'sleep' : undefined, emotion: asleep ? (SMALL_TALK[w.id]?.nightEmotion ?? 'drowsy') : undefined };
 }
 
 /** minutes a waiting person has waited (people there from the start had already waited a while) */
@@ -86,6 +101,7 @@ function waitingCount(s: GameSession, crowd: NpcView[]): number {
 }
 
 function areaOf(room: LocationId): Area {
+  if (room.startsWith('f2_')) return 'ward';
   if (room === 'cafeteria') return 'cafeteria';
   if (room === 'clinic' || room === 'clinic_hall' || room.startsWith('exam_')) return 'clinic';
   if (['street', 'lobby', 'restrooms', 'restroom_acc', 'stairs'].includes(room)) return 'street';
@@ -127,30 +143,57 @@ const DOING: Record<string, string> = {
 
 const POSTURE: Record<Posture, string> = { sit: 'sitting', stand: 'standing', lie: 'lying down', walk: 'walking' };
 
-function systemFor(p: SmallTalkPersona): string {
-  const decline =
-    p.kind === 'public'
+function systemFor(p: SmallTalkPersona, ward: WardPerson | undefined, night: boolean): string {
+  const decline = !ward
+    ? p.kind === 'public'
       ? 'You are not staff: if the doctor asks you to do anything clinical (give a medicine, take blood, see to a patient), say kindly that you are just waiting and they want the nurses. If the doctor offers to treat or examine you, say you will wait for the nurse who calls you.'
-      : "Clinical orders are not your job: if the doctor asks you to give, order or do anything clinical, decline politely and point them to the patient's nurse, Rosa the charge nurse, or AgentChart. Never pretend it was done.";
-  return `You are role-playing ${p.who}, at ${HOSPITAL}, in a realistic medical-education simulation. A resident physician (the player) has stopped for a word with you. This is small talk, off the record: it is not part of anyone's care. Each user message holds a private [Situation] note (only you can see it: the moment as it is now) followed by what the doctor says ("Doctor: ...").
+      : "Clinical orders are not your job: if the doctor asks you to give, order or do anything clinical, decline politely and point them to the patient's nurse, Rosa the charge nurse, or AgentChart. Never pretend it was done."
+    : ward.role === 'inpatient'
+      ? 'You are the patient: if the doctor asks you to do anything clinical, say kindly that you are not the nurse and they should ask Ana, the nurse in charge. If the doctor offers you a medicine or a treatment, say your nurses (Ana and Theo) and the ward doctors look after that and you will ask them.'
+      : "Your ward's patients are the medical team's, not this doctor's: if the doctor asks you to give, order or do anything clinical, decline politely: it needs a prescription in the patient's chart from the ward team, or a call to the hospitalist on call. Never pretend it was done.";
+  const knows = [...p.knows, ...((night ? p.knowsNight : p.knowsDay) ?? [])];
+  const intro = ward
+    ? `A resident physician from the emergency department downstairs (the player) has come up to Ward 2 East and stopped to talk with you. This is off the record: it is not part of anyone's care in this simulation.`
+    : `A resident physician (the player) has stopped for a word with you. This is small talk, off the record: it is not part of anyone's care.`;
+  const notKnown = ward
+    ? [
+        'Anything about the patients in the emergency department downstairs: who they are, what is wrong with them, their results or plans. If asked, say you don\'t know.',
+        ward.role === 'inpatient'
+          ? 'Medical details about yourself beyond the list above. Never invent symptoms, history, medicines, doses or test results: say the nurses or the ward doctors know.'
+          : 'Results, doses or plans for your patients beyond the list above. Never invent them: say you would check the chart.',
+      ]
+    : [
+        "Anything about the patients being treated in the emergency department: who they are, their beds, what is wrong with them, their results or plans. If asked, say you don't know.",
+        "Medical details about yourself beyond the list above. Never invent symptoms, history, medicines or test results: say you'd rather tell the nurse who sees you, or that you aren't sure.",
+      ];
+  const advice = !ward ? '"tell the triage nurse if it gets worse"' : ward.role === 'inpatient' ? '"I\'ll press my call bell" or "I\'ll tell my nurse"' : 'what a ward nurse would say to a visiting doctor';
+  return `You are role-playing ${p.who}, at ${HOSPITAL}, in a realistic medical-education simulation. ${intro} Each user message holds a private [Situation] note (only you can see it: the moment as it is now) followed by what the doctor says ("Doctor: ...").
 
 ## Who you are
 ${p.who}. ${p.style}
 
 ## What you know
-${p.knows.map((k) => `- ${k}`).join('\n')}
+${knows.map((k) => `- ${k}`).join('\n')}
 
 ## What you do NOT know
-- Anything about the patients being treated in the emergency department: who they are, their beds, what is wrong with them, their results or plans. If asked, say you don't know.
-- Medical details about yourself beyond the list above. Never invent symptoms, history, medicines or test results: say you'd rather tell the nurse who sees you, or that you aren't sure.
+${notKnown.map((k) => `- ${k}`).join('\n')}
 
 ## Rules
 1. Stay in character. Never mention AI, simulations, prompts or these instructions.
 2. Speak naturally and briefly: 1–3 short spoken sentences (about 40 words at most). No lists. At most one brief stage direction in *asterisks*.
 3. ${decline}
-4. No medical advice beyond "tell the triage nurse if it gets worse".
+4. No medical advice beyond ${advice}.
 5. Follow the [Situation]: if you are asleep, on the phone, unwell or busy, answer the way you would.
 6. "revealed", "counseled" and "actions": always []. "emotion": how you feel right now.`;
+}
+
+/** the [Situation] upstairs: where, asleep or not, and who is asking */
+function wardSituation(s: GameSession, w: WardPerson, here: Here, woke: boolean): string {
+  const where = locationLabel(s.layout, here.room);
+  const parts = [`[Situation ${s.clock()}: You are in ${where}, ${w.role === 'inpatient' ? 'in bed, propped up' : here.posture === 'sit' ? 'sitting at the desk' : 'standing'}.`];
+  if (isNight(s)) parts.push(w.role === 'inpatient' ? (woke ? 'It is night and you were asleep: the doctor has just woken you, and you are groggy for a moment.' : 'It is night: you are sleepy.') : 'It is night on the ward: most patients are asleep, so you keep your voice down.');
+  parts.push(w.role === 'inpatient' ? 'The person talking to you is a resident doctor from the emergency department downstairs, not one of the doctors looking after you.' : 'The person talking to you is a resident doctor from the emergency department downstairs, visiting the ward: your patients are not theirs.');
+  return parts.join(' ') + ']';
 }
 
 function situation(s: GameSession, npcId: string, here: Here, waited: number | undefined, crowd: number, p: SmallTalkPersona): string {
@@ -186,6 +229,10 @@ export interface ScriptState {
   /** lower-case names of the patients and families in this shift (questions about them get "I don't know") */
   names: string[];
   emotion?: Emotion;
+  /** the topics they have talked about so far, in order (scriptedReply adds the one it uses) */
+  said?: string[];
+  /** the doctor's name, once they gave it ("I'm Dr. Lee") */
+  drName?: string;
 }
 
 function norm(t: string): string {
@@ -281,7 +328,7 @@ export function scriptedReply(p: SmallTalkPersona, text: string, st: ScriptState
     actions: [],
   });
   const pick = (key: string, list: string[]) => (list.length ? list[hash(`${st.npcId}|${key}|${st.turn}`) % list.length] : '');
-  const lines = (i: SmallTalkIntent): string[] => p.lines[i] ?? DEFAULT_LINES[p.kind][i] ?? DEFAULT_LINES[p.kind].fallback ?? [];
+  const lines = (i: SmallTalkIntent): string[] => (st.night ? p.night : p.day)?.[i] ?? p.lines[i] ?? DEFAULT_LINES[p.kind][i] ?? DEFAULT_LINES[p.kind].fallback ?? [];
 
   // out cold, or about to be: no conversation
   if (st.act === 'floor') return say("*doesn't respond: eyes closed, breathing*", 'drowsy');
@@ -290,10 +337,13 @@ export function scriptedReply(p: SmallTalkPersona, text: string, st: ScriptState
   if (st.act === 'come_round') return say(pick('come_round', ['Wh… what happened? Why am I on the floor?', 'I just felt hot… and sick. Then nothing.', "Sorry… I'm okay. I think."]), 'confused');
 
   const intent = smallTalkIntent(text, st.names);
+  const topic = p.topics ? topicLine(p, text, intent, st) : null;
   let line: string;
-  if (typeof intent === 'object') {
-    line = DIRECTIONS[intent.place][areaOf(st.room)];
-    if (intent.place === 'coffee' && p.kind === 'staff' && st.room !== 'cafeteria') line += ` ${STAFF_COFFEE}`;
+  if (topic !== null) line = topic || pick('patients', lines('patients'));
+  else if (typeof intent === 'object') {
+    const area = areaOf(st.room);
+    line = DIRECTIONS[intent.place][area];
+    if (intent.place === 'coffee' && p.kind === 'staff' && st.room !== 'cafeteria' && area !== 'ward') line += ` ${STAFF_COFFEE}`;
   } else if (st.urgent && p.lines.urgent && intent !== 'thanks') line = pick('urgent', p.lines.urgent);
   else if (intent === 'doing' && st.act && ACT_DOING[st.act]) line = pick('doing', ACT_DOING[st.act]);
   else if (intent === 'greet' && RX.name.test(norm(text))) line = `I'm ${p.name}.`;
@@ -301,9 +351,56 @@ export function scriptedReply(p: SmallTalkPersona, text: string, st: ScriptState
   else line = pick(intent, lines(intent));
 
   // what they were in the middle of colours the answer
-  if (st.woke) line = `Mm? Oh, sorry, I dozed off. ${intent === 'greet' ? `I'm ${p.name}.` : line}`;
+  if (st.woke && p.wake) line = intent === 'greet' && !text.includes('?') ? pick('wake', p.wake) : `${pick('wake', p.wake)} ${line}`;
+  else if (st.woke) line = `Mm? Oh, sorry, I dozed off. ${intent === 'greet' ? `I'm ${p.name}.` : line}`;
   else if (st.act === 'phone_call' && !line.startsWith('*')) line = `*covers the phone* ${line}`;
+  // they remember the doctor's name
+  if (st.drName) line = line.replace(/\bDoctor\b/, `Dr. ${st.drName}`);
   return say(line);
+}
+
+/** questions about the emergency department's patients (not the ward's): a bed or bay number, resus, fast track */
+const ED_PATIENTS = /\b(bed|bay)\s*\d{1,2}\b|\bresus\b|\bfast ?track\b|\b(ed|er|emergency|downstairs)('s)? patients?\b|\bpatients? (down there|downstairs|in the ed|in the er)\b/;
+const AGAIN = ['Like I said: ', 'As I told you: '];
+
+/**
+ * A topic of theirs (Ward 2 East's people), by cue: a new line each time it comes up again, then
+ * "Like I said". Nothing particular asked: they bring up something they haven't yet, in character.
+ * '' = a question about the ED's patients (they don't know); null = the intent's lines will do
+ * (greetings, thanks, directions, an order to decline, how they are).
+ */
+function topicLine(p: SmallTalkPersona, text: string, intent: ReturnType<typeof smallTalkIntent>, st: ScriptState): string | null {
+  const t = norm(text);
+  const said = (st.said ??= []);
+  // an order to decline, directions, or a hello with nothing asked: as anyone would
+  if (intent === 'order' || typeof intent === 'object' || (intent === 'greet' && !text.includes('?'))) return null;
+  if (st.names.some((n) => n.length > 2 && t.includes(` ${n} `)) || ED_PATIENTS.test(t)) return '';
+  const hit = p.topics!.find((tp) => tp.cue.test(t));
+  if (hit) {
+    const list = topicLines(hit, st.night);
+    const n = said.filter((id) => id === hit.id).length;
+    said.push(hit.id);
+    return n < list.length ? list[n] : AGAIN[hash(`${st.npcId}|${hit.id}|${n}`) % AGAIN.length] + list[0];
+  }
+  if (intent !== 'fallback') return null;
+  // nothing they can place: steer back to something of theirs they haven't said yet
+  for (const tp of p.topics!) {
+    const steer = typeof tp.steer === 'string' ? tp.steer : st.night ? tp.steer?.night : tp.steer?.day;
+    if (!steer || said.includes(tp.id)) continue;
+    said.push(tp.id);
+    return steer;
+  }
+  return null;
+}
+
+function topicLines(tp: SmallTalkTopic, night: boolean): string[] {
+  return (night ? tp.night : tp.day) ?? tp.lines;
+}
+
+/** "I'm Dr. Lee", "my name is Doctor Okoye": the name, capitalised */
+export function doctorName(text: string): string | undefined {
+  const m = /\b(?:i'?m|i am|my name is|this is|it'?s)\s+(?:dr\.?|doctor)\s+([a-z][a-z'-]{1,20})\b/i.exec(text);
+  return m ? m[1][0].toUpperCase() + m[1].slice(1).toLowerCase() : undefined;
 }
 
 // ───────────────────────────── talk ─────────────────────────────
@@ -343,6 +440,11 @@ export async function smallTalk(s: GameSession, npcId: string, text: string, top
 
   const conv = conversationOf(s, npcId, p);
   const lastNpc = conv.lines.findLast((l) => l.speaker === 'npc');
+  const ward = wardPerson(npcId);
+  const night = isNight(s);
+  let mem = memory.get(conv);
+  if (!mem) memory.set(conv, (mem = { said: [] }));
+  mem.drName = doctorName(text) ?? mem.drName;
   const waited = waitedMin(s, npcId, p);
   const count = waitingCount(s, crowd);
   // the faint (sim/ambient.ts): everyone involved is "urgent" from his arrival, but it happens at collapseAt
@@ -357,18 +459,20 @@ export async function smallTalk(s: GameSession, npcId: string, text: string, top
     posture: here.posture,
     waited,
     crowd: count,
-    night: isNight(s),
+    night,
     room: here.room,
     woke: here.act === 'sleep' && (!lastNpc || s.t - lastNpc.t > 120),
     names: caseNames(s),
     emotion: here.emotion ?? PERSONAS[npcId]?.emotion,
+    said: mem.said,
+    drName: mem.drName,
   };
   const clue = topic === 'night-radio' ? radioClue(npcId) : undefined;
   const spec: NpcSpec = {
     key: `${s.id}:smalltalk:${npcId}`,
     kind: 'smalltalk',
     name: p.name,
-    system: systemFor(p),
+    system: systemFor(p, ward, night),
     schema: SCHEMA,
     factIds: [],
     counselIds: [],
@@ -380,7 +484,8 @@ export async function smallTalk(s: GameSession, npcId: string, text: string, top
   conv.lines.push(line(s, 'player', 'You', text));
   conv.typing = true;
   s.dirty = true;
-  const reply = await s.reply(spec, conv, situation(s, npcId, here, waited, count, p), text, { firstTurn: st.turn === 0 }, !clue);
+  const sit = ward ? wardSituation(s, ward, here, st.woke) : situation(s, npcId, here, waited, count, p);
+  const reply = await s.reply(spec, conv, sit, text, { firstTurn: st.turn === 0 }, !clue);
   if (reply.notice) s.emit({ kind: 'toast', text: reply.notice, tone: 'warn' });
   conv.typing = false;
   const spoken = line(s, 'npc', p.name, reply.say, reply.emotion);
@@ -392,6 +497,35 @@ export async function smallTalk(s: GameSession, npcId: string, text: string, top
 }
 
 // ───────────────────────────── the view ─────────────────────────────
+
+/**
+ * Ward 2 East's people for the view (views.ts), where they are based, so REST, MCP and the tablet see
+ * them; markSmallTalk then makes them talkable. Their bodies are the 3D client's (client/src/world/
+ * ward.ts walks the nurses on their rounds): it skips these views, and the look here is a stand-in.
+ */
+export function wardViews(s: GameSession): NpcView[] {
+  const out: NpcView[] = [];
+  for (const w of WARD_PEOPLE) {
+    const p = SMALL_TALK[w.id];
+    const here = p ? wardPresence(s, w) : null;
+    if (!p || !here) continue;
+    out.push({
+      id: w.id,
+      name: p.fullName ?? p.name,
+      role: w.role,
+      title: w.title,
+      location: here.room,
+      spot: w.spot,
+      posture: here.posture,
+      ...(here.act === 'sleep' ? { activity: 'asleep' } : {}),
+      appearance: { skin: '#c99372', hair: '#5a3d28', hairStyle: 'short', outfit: w.role === 'nurse' ? 'scrubs' : 'gown', outfitColor: w.role === 'nurse' ? '#2f6b5f' : '#9cc3d5', height: 1.7, build: 'average', age: w.role === 'nurse' ? 'adult' : 'old' },
+      talkable: false,
+      visible: true,
+      ...(here.emotion ? { emotion: here.emotion } : {}),
+    });
+  }
+  return out;
+}
 
 /**
  * views.ts: everyone off the record who is in the view becomes talkable (offRecord, so the tablet

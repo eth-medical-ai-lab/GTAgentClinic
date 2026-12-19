@@ -9,6 +9,7 @@ import { startupLook } from '../startupLook';
 import { browserDemo, touchTour } from '../demo/mode';
 import type { LayoutDef } from '../../../shared/layout';
 import { dischargePickup, PUSH_GAP, roomAt, spotFor } from '../../../shared/layout';
+import { levelOfRoom, wardPerson } from '../../../shared/floors';
 import type { Appearance, CameraMode, NpcView, PlayerView } from '../../../shared/types';
 import { clockAt } from '../../../shared/types';
 import { buildWorld, type Interactable } from './builder';
@@ -22,6 +23,11 @@ import { Amenities } from './amenities';
 import type { NpcErrands } from './payment';
 import { HandHygiene } from './hygiene';
 import { Wheelchair } from './wheelchair';
+import { DriveBar } from './driveBar';
+import { Joyride } from './joyride';
+import type { WarnSpot } from './vehicles';
+import { WarnGlow } from './warnGlow';
+import { ISLAND_TOP, siteHeight } from './exterior';
 import { Workstations } from './workstation';
 import { Crowd, crowdOff } from './crowd';
 import { dischargeOverlap, dischargePose, fitTransportHeadings, STRETCHER_PUSH_GAP } from './dischargeRoute';
@@ -210,7 +216,7 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
   // bay curtains (curtains.ts): solid where drawn; whoever goes through pulls them open and closed.
   // NPC routes use the doorway end of a bay's front (the rest is a wall to the nav grid)
   const curtains = new Curtains(built.curtains, { scene, camera, player: () => controller, gestures, mode: () => mode, npcs: () => npcs.values(), npc: (id) => npcs.get(id), tall: built.tall, audit: new URLSearchParams(location.search).has('debug') });
-  const nav = new NavGrid([...built.colliders, ...stairBoxes, ...floors.groundBlockers, ...curtains.navBlockers], { minX: -1, maxX: layout.width + 1, minZ: -1, maxZ: layout.depth + 9 });
+  const nav = new NavGrid([...built.colliders, ...built.exterior.planting, ...stairBoxes, ...floors.groundBlockers, ...curtains.navBlockers], { minX: -1, maxX: layout.width + 1, minZ: -1, maxZ: layout.depth + 9 });
   floors.attach();
   curtains.attach(built);
   // NPC walking (steering.ts): routes round furniture by footprint and round people, smooth turns, people avoid people
@@ -218,7 +224,15 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
   steer.onSit = (st) => applyFinalPosture(st as NpcState);
   steer.gate = curtains.gate;
   steer.gateFace = curtains.gateFace;
-  const groundHeight = (x: number, z: number, y = 0) => floors.groundAt(x, z, y);
+  // outdoors you step up onto the planting islands' lawn and mulch (NPC routes keep off them: the nav grid above)
+  const onPlanting = (x: number, z: number) => built.exterior.planting.some((b) => x > b.min.x && x < b.max.x && z > b.min.z && z < b.max.z);
+  // and down off the curb onto the street
+  const site = siteHeight(layout);
+  const groundHeight = (x: number, z: number, y = 0) => {
+    const g = floors.groundAt(x, z, y);
+    if (g > 0 || y >= 1) return g;
+    return onPlanting(x, z) ? ISLAND_TOP : (site(x, z) ?? g);
+  };
   /** ceiling height above (x, z): a room's own (a double-height stair core) or the wall height; none outdoors */
   function ceilingAt(x: number, z: number): number {
     const up = floors.ceilingAt(x, z);
@@ -310,7 +324,7 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
   let followId: string | null = null;
 
   const trolleys = new Map<string, ReturnType<typeof transportStretcher>>();
-  const controller = new PlayerController(canvas, camera, built.colliders, built.cameraBlockers, built.bounds, {
+  const controller = new PlayerController(canvas, camera, built.colliders, built.cameraBlockers, built.walk, {
     onCycleCamera: () => {
       const next = MODES[(MODES.indexOf(mode) + 1) % MODES.length];
       api.setCameraMode(next);
@@ -449,17 +463,22 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       hintUntil = performance.now() + ms;
     },
     // someone there, or on the way to sit there (steering.ts seats them at the seat nearest their spot);
-    // these NPCs are all on the ground floor (the ward's people upstairs keep to their rounds: ward.ts)
+    // these NPCs are all on the ground floor, as are the radiographers (imagingLife.ts); upstairs, the
+    // ward's people (ward.ts: the nurse in charge sits at the station's desk)
     occupied: (x, z, r, level = 0) =>
-      level === 0 &&
-      [...npcs.values()].some((st) => {
-        if (!st.v.visible) return false;
-        if (Math.hypot(st.pos.x - x, st.pos.y - z) < r) return true;
-        if (!st.path || st.v.posture !== 'sit') return false;
-        const s = seatNear(st.dest.x, st.dest.z) ?? st.dest;
-        return Math.hypot(s.x - x, s.z - z) < r;
-      }),
+      level === 0
+        ? imaging.occupies(x, z, r) ||
+          [...npcs.values()].some((st) => {
+            if (!st.v.visible) return false;
+            if (Math.hypot(st.pos.x - x, st.pos.y - z) < r) return true;
+            if (!st.path || st.v.posture !== 'sit') return false;
+            const s = seatNear(st.dest.x, st.dest.z) ?? st.dest;
+            return Math.hypot(s.x - x, s.z - z) < r;
+          })
+        : (floors.ward?.occupies(x, z, r) ?? false),
     colliders: built.colliders,
+    // the desk chairs that roll (workstation.ts moves them)
+    deskChair: (id) => ws.chair(id),
     // walking up to a sofa, a coffee machine or a till: round things, on your storey's nav grid
     path: (x, z) => playerNav().findPath(controller.pos.x, controller.pos.y, x, z),
     // paying (payment.ts): what you owe on screen, the cashier coming after you, his lines (voiced as an aside)
@@ -546,10 +565,31 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       hint.textContent = text;
       hintUntil = performance.now() + ms;
     },
-    groundAt: (x, z, y) => floors.groundAt(x, z, y),
+    groundAt: groundHeight,
     floorY: () => floors.floorY,
     npcs: () => (floors.viewLevel === 0 ? npcs.values() : []),
   });
+  let inCab = false;
+  // the hidden ambulance keys, and driving the ambulance round the lot (joyride.ts; client-only)
+  const joyride = new Joyride({
+    controller,
+    built,
+    layout,
+    items,
+    cameraMode: () => mode,
+    hint: (text, ms = 4000) => {
+      hint.textContent = text;
+      hintUntil = performance.now() + ms;
+    },
+    groundAt: groundHeight,
+    viewLevel: () => floors.viewLevel,
+    avatar: () => (avatar instanceof AvatarCharacter ? avatar : null),
+    hands,
+  });
+  const driveBar = new DriveBar(container);
+  // its warning lights on the paint and the road (tickScreens flashes them)
+  const warnGlow = built.ambulance ? new WarnGlow(built.ambulance.group, (built.ambulance.group.userData.warnSpots ?? []) as WarnSpot[]) : null;
+  if (warnGlow) built.root.add(warnGlow.group);
   // every cupboard, wardrobe, drawer and cart opens; the controlled drugs need the nurse in charge's key
   // and the crash carts carry a seal (cabinets.ts; client-only, off the record)
   const cabinets = new Cabinets({
@@ -641,6 +681,7 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
 
   controller.groundAt = groundHeight;
   controller.ceilingAt = ceilingAt;
+  controller.walls = built.occluders;
   const spawn = { ...layout.playerSpawn };
   // dev aid for screenshots: ?wpos=x,z,yawDeg[,pitchDeg]
   const wpos = new URLSearchParams(location.search).get('wpos');
@@ -892,6 +933,8 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     for (const v of view.npcs) {
       if (crowdOff && v.ambient?.crowd) continue;
       if (v.role === 'patient' && v.discharge?.phase === 'departed') continue;
+      // upstairs people have their bodies in floors.ts (ward.ts walks Ward 2 East's nurses on their rounds)
+      if (levelOfRoom(layout, v.location) > 0) continue;
       seen.add(v.id);
       const dk = `${v.location}|${v.spot}`;
       const dupIndex = v.ambient?.at ? 0 : (dupCount.get(dk) ?? 0);
@@ -1017,6 +1060,26 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     return v.role === 'patient' ? `Talk to ${v.name} (${v.title})` : `Talk to ${v.name}${v.title ? ` (${v.title})` : ''}`;
   }
 
+  /** one of Ward 2 East's people, as the server has them (talkable off the record); none in the browser demo */
+  function wardView(id: string): NpcView | undefined {
+    return wardPerson(id) ? lastView?.npcs.find((n) => n.id === id && n.talkable) : undefined;
+  }
+
+  /** A ward bed opens the NPC tablet when the patient is talkable. The demo keeps the bedside visit. */
+  function wardTarget(t: InteractTarget): InteractTarget {
+    const v = t.kind === 'use' && t.id.startsWith('ward:') ? wardView(t.id.slice(5)) : undefined;
+    return v ? { kind: 'npc', npcId: v.id, label: labelFor(v) } : t;
+  }
+
+  /** a ward nurse's body, standing or at the desk (where ward.ts has her now; feet at this storey's floor) */
+  function wardBox(p: { x: number; z: number; posture: string }, out: THREE.Box3) {
+    const y = floors.floorY;
+    const r = p.posture === 'sit' ? 0.4 : 0.33;
+    out.min.set(p.x - r, y, p.z - r);
+    out.max.set(p.x + r, y + (p.posture === 'sit' ? 1.3 : 1.75), p.z + r);
+    return out;
+  }
+
   /** pick the interactable under the given NDC (null = none) */
   function pick(ndc: THREE.Vector2): { key: string; target: InteractTarget; center: THREE.Vector3; dist: number } | null {
     raycaster.setFromCamera(ndc, camera);
@@ -1046,13 +1109,20 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       if (pay) consider(`use:${pay.id}`, pay, npcBox(st, tmpBox));
       else consider(`npc:${st.v.id}`, { kind: 'npc', npcId: st.v.id, label: labelFor(st.v) }, npcBox(st, tmpBox));
     }
+    // Ward 2 East's nurses, wherever their rounds have them (its patients: their beds, below)
+    if (!ground) for (const p of floors.wardPeople()) {
+      const v = wardView(p.id);
+      if (v && v.role === 'nurse') consider(`npc:${p.id}`, { kind: 'npc', npcId: p.id, label: labelFor(v) }, wardBox(p, tmpBox));
+    }
     // (while you owe for a coffee, the till is for paying: its inspect card steps aside, payment.ts)
-    for (const it of built.interactables) if (floors.pickable(it) && !amenities.shadows(it.key)) consider(it.key, it.target, it.box, it.target.kind === 'inspect' ? 0.45 : 0);
+    for (const it of built.interactables) if (floors.pickable(it) && !amenities.shadows(it.key)) consider(it.key, wardTarget(it.target), it.box, it.target.kind === 'inspect' ? 0.45 : 0);
     if (ground) for (const it of items.targets()) consider(`item:${it.id}`, { kind: 'item', itemId: it.id, label: items.targetLabel(it) }, it.box, -0.05);
     for (const a of amenities.targets()) if (floors.pickable(a)) consider(a.key, a.target, a.box);
     for (const a of hygiene.targets()) if (floors.pickable(a)) consider(a.key, a.target, a.box);
     // (the wheelchair offers itself only on your storey)
     for (const a of wheelchair.targets()) consider(a.key, a.target, a.box);
+    // (the ambulance's driver's door)
+    for (const a of joyride.targets()) consider(a.key, a.target, a.box);
     // aiming at someone talks to them, even past a fixture beside them (Inés and her wet-floor sign 0.7 m
     // away: aimed at her legs, the sign won and E inspected it); a fixture clearly in front (> 1.2 m nearer) still wins
     const npcHit = nearestNpc as Hit | null;
@@ -1103,6 +1173,16 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       const pay = amenities.npcTarget(st.v.id) ?? items.giveTarget(st.v);
       if (!best || d < best.dist) best = { key: pay ? `use:${pay.id}` : `npc:${st.v.id}`, target: pay ?? { kind: 'npc', npcId: st.v.id, label: labelFor(st.v) }, center: new THREE.Vector3(st.pos.x, 0, st.pos.y), dist: d };
     }
+    // upstairs: Ward 2 East's nurses (none unless you are on their floor)
+    for (const p of floors.wardPeople()) {
+      const v = wardView(p.id);
+      if (!v || v.role !== 'nurse') continue;
+      const dx = p.x - controller.pos.x;
+      const dz = p.z - controller.pos.y;
+      const d = Math.hypot(dx, dz);
+      if (d > 1.8 || d < 0.01 || (dx * fx + dz * fz) / d < 0.75) continue;
+      if (!best || d < best.dist) best = { key: `npc:${p.id}`, target: { kind: 'npc', npcId: p.id, label: labelFor(v) }, center: new THREE.Vector3(p.x, floors.floorY, p.z), dist: d };
+    }
     return best;
   }
 
@@ -1111,7 +1191,12 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     // the wheelchair's "get out" is still E, but it gets no on-screen prompt (wheelchair.ts)
     let quietFocus = false;
     // spectators (follow-cam) don't interact: no focus ring under the followed doctor
-    if (inputEnabled && !followId) {
+    // driving the ambulance: E only gets you out (joyride.ts)
+    const driving = joyride.idleTarget();
+    if (driving && inputEnabled && !followId) {
+      f = { ...driving, center: new THREE.Vector3(controller.pos.x, 0, controller.pos.y), dist: 0 };
+      quietFocus = true;
+    } else if (inputEnabled && !followId) {
       const ndc = controller.aimNdc();
       if (ndc) f = pick(ndc);
       if (mode !== 'top') {
@@ -1143,7 +1228,7 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     }
     crosshair.classList.toggle('focus', !!focus);
     if (focus) {
-      ring.visible = focus.target.kind !== 'item' && !(focus.target.kind === 'use' && (focus.target.id === 'place' || focus.target.id === 'stand' || focus.target.id.startsWith('elev:') || focus.target.id.startsWith('curtain:')));
+      ring.visible = focus.target.kind !== 'item' && !(focus.target.kind === 'use' && (focus.target.id === 'place' || focus.target.id === 'stand' || focus.target.id === 'amb:busy' || focus.target.id === 'amb:out' || focus.target.id.startsWith('elev:') || focus.target.id.startsWith('curtain:')));
       ring.position.set(focus.center.x, floors.floorY + 0.03, focus.center.z);
       const s = 1 + Math.sin(performance.now() / 220) * 0.06;
       ring.scale.set(s, s, s);
@@ -1208,6 +1293,8 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     );
   }
 
+  /** a computer asked for while you sat in a chair: begun once you're up (the frame loop) */
+  let afterRise: InteractTarget | null = null;
   /** objects and equipment are handled in the world; everything else opens a panel */
   function interactWith(t: InteractTarget) {
     // a patient's belonging back to them (itemSystem.ts)
@@ -1215,7 +1302,7 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       giveBelonging(t.id.slice(5));
       return;
     }
-    // a ward patient (no tablet up there): to the bedside, turned to them (care.ts)
+    // The browser demo's ward beds offer a bedside visit.
     if (t.kind === 'use' && t.id.startsWith('ward:')) {
       care.visit(t.id.slice(5));
       return;
@@ -1225,10 +1312,18 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     if (t.kind === 'use' && (floors.use(t.id) || curtains.use(t.id) || cabinets.use(t.id) || swingDoors.some((d) => d.use(t.id)))) return;
     // the wheelchair: sitting in it, getting out, and what you can't do from it (wheelchair.ts)
     if (wheelchair.refuses(t) || (t.kind === 'use' && wheelchair.interact(t.id))) return;
+    // the ambulance: climbing in and out (from the cab nothing else is in reach)
+    if ((t.kind === 'use' && joyride.interact(t.id)) || joyride.active) return;
     if (t.kind === 'item') items.interact(t.itemId);
     else if (t.kind === 'inspect') items.inspectSubject(t.subject);
     else if (t.kind === 'use') {
       if (!hygiene.interact(t.id)) amenities.interact(t.id);
+    }
+    // a computer while you sit in a chair (its own desk chair, often): you get up first (amenities.ts),
+    // then the workstation sits you down at it
+    else if (t.kind === 'computer' && amenities.isSeated()) {
+      amenities.standUp();
+      afterRise = t;
     }
     else if (t.kind !== 'computer' || !ws.begin(t)) cb.onInteract(t);
   }
@@ -1291,9 +1386,14 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     let center: THREE.Vector3 | null = null;
     if (key.startsWith('npc:')) {
       const st = npcs.get(key.slice(4));
+      const w = st ? undefined : floors.wardPeople().find((p) => p.id === key.slice(4));
+      const wv = w && wardView(w.id);
       if (st) {
         target = { kind: 'npc', npcId: st.v.id, label: labelFor(st.v) };
         center = new THREE.Vector3(st.pos.x, 0, st.pos.y);
+      } else if (w && wv) {
+        target = { kind: 'npc', npcId: w.id, label: labelFor(wv) };
+        center = new THREE.Vector3(w.x, floors.floorY, w.z);
       }
     } else if (key.startsWith('item:')) {
       const it = items.items.get(key.slice(5));
@@ -1317,8 +1417,8 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       }
     } else {
       const it = built.interactables.find((i: Interactable) => i.key === key);
-      if (it) {
-        target = it.target;
+      if (it && floors.pickable(it)) {
+        target = wardTarget(it.target);
         center = it.center;
       }
     }
@@ -1717,6 +1817,9 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       distAt = now + 250;
       const d: Record<string, number> = {};
       for (const st of npcs.values()) d[st.v.id] = Math.round(Math.hypot(st.pos.x - controller.pos.x, st.pos.y - controller.pos.y) * 10) / 10;
+      // Ward 2 East's people: out of earshot from another floor
+      const upstairs = floors.wardPeople().length > 0;
+      for (const p of floors.ward?.people() ?? []) d[p.id] = Math.round((Math.hypot(p.x - controller.pos.x, p.z - controller.pos.y) + (upstairs ? 0 : 30)) * 10) / 10;
       cb.onNpcDistances(d);
     }
     if (now < audioAt) return;
@@ -1727,10 +1830,14 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     const lz = controller.pos.y;
     const ly = controller.y + 1.62;
     const pose = { x: lx, y: ly, z: lz, fx: fwd.x, fy: mode === 'top' ? 0 : fwd.y, fz: fwd.z };
-    sound.frame(now, pose, controller);
+    sound.frame(now, pose, controller, joyride.engine);
     updateSpatialAudio(pose, (key) => {
       const st = npcs.get(key);
-      if (!st) return null;
+      if (!st) {
+        // a ward person up there with you (walls between you aren't checked: the ward is quiet)
+        const w = floors.wardPeople().find((p) => p.id === key);
+        return w ? { x: w.x, y: floors.floorY + (w.posture === 'lie' ? 0.85 : w.posture === 'sit' ? 1.15 : 1.6), z: w.z, occluded: false } : null;
+      }
       const y = st.ch.posture === 'lie' ? 0.85 : st.ch.posture === 'sit' ? 1.15 : st.ch.height * 0.92;
       const dx = st.pos.x - lx;
       const dy = y - ly;
@@ -1813,13 +1920,15 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       if (near) m.tick(step, blink);
     }
     // ambulance light bar
-    const flashing = gameT - lastEmsT < 120;
+    // (with you in it, only as you switch it)
+    const flashing = joyride.active ? joyride.sirens : gameT - lastEmsT < 120;
     const phase = Math.floor(performance.now() / 160) % 4;
     for (const lb of built.lightBars) {
       const mat = lb.material as THREE.MeshLambertMaterial;
       const isRed = mat.color.r > mat.color.b;
-      mat.emissiveIntensity = flashing ? ((isRed ? phase < 2 : phase >= 2) ? 2.2 : 0.05) : 0.12;
+      mat.emissiveIntensity = flashing ? ((isRed ? phase < 2 : phase >= 2) ? 5 : 0.05) : 0.12;
     }
+    warnGlow?.flash(flashing && phase < 2 ? 1 : 0, flashing && phase >= 2 ? 1 : 0, isNight ?? true);
   }
 
   function frame() {
@@ -1868,8 +1977,19 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     if (held !== null) controller.facing = held;
     avatar.root.rotation.y = controller.facing;
     // (a hand wash's step or walk over to the towels or the bin walks too: hygiene.ts moves you there)
-    avatar.update(dt, t, (controller.moving || hygiene.stepping) && !wheelchair.holdsPose, wheelchair.holdsPose ? 0 : hygiene.stepping ? hygiene.stepSpeed : Math.min(controller.speed, 6));
+    const posed = wheelchair.holdsPose || joyride.holdsPose;
+    joyride.beforeAvatar();
+    avatar.update(dt, t, (controller.moving || hygiene.stepping) && !posed, posed ? 0 : hygiene.stepping ? hygiene.stepSpeed : Math.min(controller.speed, 6));
     wheelchair.afterAvatar(dt);
+    // the ambulance: your body getting in, at the wheel (in first person too: your hands on it) and getting out
+    joyride.update(dt);
+    warnGlow?.follow();
+    if (joyride.hidesRider) avatar.root.visible = false;
+    if (joyride.active) inCab = true;
+    else if (inCab) {
+      inCab = false;
+      avatar.root.visible = mode !== 'first';
+    }
     updateHeadBob(dt);
     // the CT couch, the X-ray tube, the radiographers…, before the patients they carry are placed (imagingLife.ts)
     imaging.update(dt, t);
@@ -1878,6 +1998,13 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     // at the bedside: lean, look, the hand on the rail and an exam's hand (asked of hands.apply)
     care.apply(dt);
     amenities.update(dt);
+    // up out of the chair: now the workstation you asked for (walking off calls it off)
+    if (afterRise && (controller.steering || controller.path)) afterRise = null;
+    else if (afterRise && !amenities.handAction) {
+      const t = afterRise;
+      afterRise = null;
+      interactWith(t);
+    }
     // hand rub, washing, masks: the arms' reach and the fingers (asked of hands.apply)
     hygiene.update(dt);
     hands.apply(dt);
@@ -1904,6 +2031,7 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     // hint fades after first lock/click or timeout
     if (controller.isLocked() && mode !== 'top') hintUntil = Math.min(hintUntil, now + 1500);
     hint.style.opacity = now < hintUntil && inputEnabled ? '1' : '0';
+    driveBar.update(joyride.atWheel && inputEnabled, joyride.sirens);
     const needsCapture = mode !== 'top' && !controller.walkOnly && !controller.isLocked();
     // while looking around the game holds the mouse: say how to get it back (Tab: the tablet frees it, App.tsx)
     const controls = browserDemo && touchTour() ? '' : needsCapture
@@ -1955,6 +2083,14 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       sipNow: () => amenities.sipNow(),
       /** the wheelchair (wheelchair.ts): pose, speed, wheels, strokes; the rider in the chair's frame (m) */
       wheelchair: () => wheelchair.debug(),
+      /** the ambulance joyride (joyride.ts): keys, driving, where the van is */
+      joyride: () => joyride.debug(),
+      /** the planting islands outside, as [minX, minZ, maxX, maxZ]: you walk up onto them (exterior.ts) */
+      planting: () => built.exterior.planting.map((b) => [b.min.x, b.min.z, b.max.x, b.max.z]),
+      /** what the ambulance can hit on the lot (joyride.ts) */
+      joyrideObstacles: () => joyride.obstacles(),
+      joyridePlace: (x: number, z: number, headingDeg: number) => joyride.debugPlace(x, z, headingDeg),
+      joyrideHold: (t: number | null) => joyride.debugHold(t),
       dischargeRouteAudit(id: string) {
         const st = npcs.get(id);
         const walk = st?.timedWalk;
@@ -2002,6 +2138,8 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
         speed: controller.speed,
         moving: controller.moving,
         camY: camera.position.y,
+        cam: camera.position.toArray(),
+        near: camera.near,
         yaw: controller.yaw,
         pitch: controller.pitch,
         facing: controller.facing,
@@ -2011,6 +2149,8 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
         clip: (avatar as { clip?: string }).clip ?? null,
         toes: (avatar as { toesWorld?: () => [number, number, number][] }).toesWorld?.() ?? [],
         bob: controller.headBob,
+        /** the player's own body is drawn (hidden in first person, and in the ambulance's cab) */
+        visible: avatar.root.visible,
       }),
       /** the player's body for tests: facing, feet, shoulder/elbow/wrist joints (world m) */
       body() {
@@ -2129,6 +2269,10 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       careVisit: (id: string) => care.visit(id),
       /** the ward's patients (ids for careVisit) */
       wardPatients: () => floors.wardPatients().map((p) => ({ id: p.id, x: p.x, z: p.z, level: p.level })),
+      /** a ward nurse waiting at a stop of her rounds sets off for the next one now (ward.ts) */
+      wardHurry: (id: string) => floors.ward?.hurry(id) ?? false,
+      /** each leg of the ward nurses' rounds and whether it has a route (ward.ts) */
+      wardLegs: () => floors.ward?.legs() ?? [],
       careExam: (maneuver: string) => care.exam(maneuver),
       care: () => care.debug(),
       careClearance: () => care.clearance(),
@@ -2279,9 +2423,13 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     playerPosition() {
       return { x: controller.pos.x, z: controller.pos.y, room: lastRoom };
     },
-    setCare(npcId: string | null) {
-      // the tablet open for a patient in bed: you turn to them at the bedside (care.ts)
-      care.setTablet(npcId);
+    setCare(npcId: string | null, tucked = false) {
+      const wardId = npcId && wardPerson(npcId) ? npcId : null;
+      care.setTablet(wardId && tucked ? null : npcId);
+      floors.ward?.setTablet(tucked ? null : wardId);
+    },
+    setJoyride(on: boolean) {
+      joyride.setEnabled(on);
     },
     setFollow(id: string | null) {
       followId = id;
@@ -2313,6 +2461,8 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
     },
     workstation: ws,
     say(npcId: string, text: string) {
+      // (Ward 2 East's people have speech bubbles but no name tags: ward.ts places them)
+      if (!npcs.has(npcId) && wardPerson(npcId)) labels.ensure(npcId, '', '', null, undefined);
       labels.say(npcId, text);
       const st = npcs.get(npcId);
       if (st) st.sayAt = performance.now();
@@ -2326,6 +2476,7 @@ export function createWorld(container: HTMLElement, layout: LayoutDef, cb: World
       crosshair.remove();
       hint.remove();
       controlHint.remove();
+      driveBar.dispose();
       if (debugTimer) clearInterval(debugTimer);
       disposed = true;
       Object.assign(lm, prevLm); // loading-screen hooks

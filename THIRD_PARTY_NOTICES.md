@@ -16,9 +16,10 @@ Parts marked *generated* are rewritten by `node scripts/notices.mjs` (`--check` 
 | Waiting-room sounds: a small dog barking (3 cuts) and coughs (5 cuts), trimmed and normalized | `client/public/res/audio/crowd/` | Dog: "Scottish Terrier Puppies Playing and Barking" (RegicideAudio, [Internet Archive](https://archive.org/details/ScottishTerrierPuppiesPlayingAndBarking)), from Frith Films' 1952 *Mother Mack Trains Her Seven Puppies* (Prelinger Archives). Coughs: PDSounds recordings by stilgar and ezwa, and Ashe Kirk, via Wikimedia Commons. Per file in [CREDITS.txt](client/public/res/audio/CREDITS.txt) | Public Domain Mark 1.0 (dog), public domain (PDSounds), CC0 1.0 (Ashe Kirk) |
 | 36 additional motion-capture clips (seated idles, upper-body gestures, crouch) | `client/public/res/chars/anims.glb` | [Microsoft Rocketbox Avatar Library](https://github.com/microsoft/Microsoft-Rocketbox) | MIT (as above) |
 | Anton, a display typeface (unmodified TTF): the GTAgentClinic wordmark and the loading screen's shift title | `client/public/res/fonts/` | [Anton](https://github.com/googlefonts/AntonFont) by Vernon Adams, © 2020 The Anton Project Authors, via [google/fonts](https://github.com/google/fonts/tree/main/ofl/anton) | SIL Open Font License 1.1. The full text ships as [OFL.txt](client/public/res/fonts/OFL.txt) |
+| The ambulance you drive: engine idling, pulling and starting, a tire squeal, two impacts (6 cuts) | `client/public/res/audio/van/` | [Freesound](https://freesound.org): Therancher01, pnwheeler, audible-edge, mickyman5000, qubodup. Per file in [CREDITS.txt](client/public/res/audio/CREDITS.txt) | CC0 1.0 |
 | 5 loading-screen comic panels | `client/public/res/loading/` | Rendered for this project from the Rocketbox characters above, procedural props and the ambientCG brick set (`scripts/assets/render-loading-art.mjs`); no outside artwork | MIT (Rocketbox), CC0 1.0 (brick texture) |
 
-Everything else in the soundscape (monitors, alarms, room tone, phones, pumps, footsteps, doors, carts, sirens) is synthesized at run time with Web Audio.
+Everything else in the soundscape (monitors, alarms, room tone, phones, pumps, footsteps, doors, carts, sirens, horn) is synthesized at run time with Web Audio.
 
 Credit and licence files that ship next to the assets (*generated*):
 

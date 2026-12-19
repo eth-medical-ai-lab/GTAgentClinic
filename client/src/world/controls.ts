@@ -31,7 +31,7 @@ export interface ControllerHooks {
 const LOCK_LOOK = 0.0023;
 const DRAG_LOOK = 0.0042;
 
-const EYE = 1.65;
+export const EYE = 1.65;
 const RADIUS = 0.3;
 /** brisk hospital walk; run with Shift or by double-tapping (and holding) W */
 const WALK = 2.1;
@@ -58,6 +58,40 @@ export interface Ride {
   readonly eye: THREE.Vector3;
   /** third person: height of the camera boom's pivot above the feet (m) */
   readonly pivot: number;
+  /** third person: the boom's length (m) for something big (an ambulance); unset = the usual */
+  readonly boom?: number;
+  /** every frame, if it has a horn: is Space held? */
+  horn?(on: boolean): void;
+  /** Q, if it has a siren */
+  siren?(): void;
+}
+
+/** something solid that may stand at an angle: the box is its bounds, `turned` its real footprint (a frame at x, z) */
+export interface TurnedBox extends THREE.Box3 {
+  turned?: { x: number; z: number; heading: number; x0: number; x1: number; z0: number; z1: number };
+}
+
+/** where a body of radius RADIUS at (x, z) ends up against a rectangle: out of it by the nearest way */
+function pushOut(x: number, z: number, x0: number, z0: number, x1: number, z1: number): [number, number] {
+  const cx = Math.max(x0, Math.min(x, x1));
+  const cz = Math.max(z0, Math.min(z, z1));
+  const dx = x - cx;
+  const dz = z - cz;
+  const d2 = dx * dx + dz * dz;
+  if (d2 >= RADIUS * RADIUS) return [x, z];
+  if (d2 > 1e-8) {
+    const d = Math.sqrt(d2);
+    return [cx + (dx / d) * RADIUS, cz + (dz / d) * RADIUS];
+  }
+  // inside: out along the smallest penetration axis
+  const left = x - x0;
+  const right = x1 - x;
+  const top = z - z0;
+  const bottom = z1 - z;
+  const m = Math.min(left, right, top, bottom);
+  if (m === left) return [x0 - RADIUS, z];
+  if (m === right) return [x1 + RADIUS, z];
+  return m === top ? [x, z0 - RADIUS] : [x, z1 + RADIUS];
 }
 
 export class PlayerController {
@@ -140,6 +174,13 @@ export class PlayerController {
   thirdDist = 2.7;
   private camPos = new THREE.Vector3();
   private camInit = false;
+  /** the walls' solid parts, door openings left open (the world's occluders): the camera's check in a doorway */
+  walls: THREE.Box3[] = [];
+  private readonly ray = new THREE.Ray();
+  private readonly grown = new THREE.Box3();
+  private readonly hit = new THREE.Vector3();
+  private readonly dir = new THREE.Vector3();
+  private readonly from = new THREE.Vector3();
   private bob = 0;
   private listeners: [EventTarget, string, EventListener, AddEventListenerOptions?][] = [];
 
@@ -504,8 +545,13 @@ export class PlayerController {
         this.hooks.onDropKey?.();
         return;
       }
+      if (code === 'KeyQ' && !e.repeat && this.ride?.siren) {
+        this.ride.siren();
+        return;
+      }
       if (code === 'Space') {
         e.preventDefault();
+        if (this.ride) this.keys.add(code);
         if (!e.repeat && this.grounded && !this.ride) {
           // the legs push off the floor first (the avatar dips and extends, jump.ts); then the body flies
           this.windLen = this.windT = jumpWind(this.speed);
@@ -614,6 +660,15 @@ export class PlayerController {
     return new THREE.Vector2(0, 0);
   }
 
+  /**
+   * Resolve where you stand against the colliders now (they moved, you didn't: a door leaf that
+   * stopped across you puts you out on your side of it). On foot only: a ride keeps its own collisions.
+   */
+  settle() {
+    if (this.ride) return;
+    this.pos.set(...this.collide(this.pos.x, this.pos.y));
+  }
+
   private collide(x: number, z: number): [number, number] {
     let px = x;
     let pz = z;
@@ -649,28 +704,19 @@ export class PlayerController {
       for (const b of this.colliders) {
         if (px < b.min.x - RADIUS || px > b.max.x + RADIUS || pz < b.min.z - RADIUS || pz > b.max.z + RADIUS) continue;
         if (b.max.y <= y0 || b.min.y >= y1) continue;
-        const cx = Math.max(b.min.x, Math.min(px, b.max.x));
-        const cz = Math.max(b.min.z, Math.min(pz, b.max.z));
-        const dx = px - cx;
-        const dz = pz - cz;
-        const d2 = dx * dx + dz * dz;
-        if (d2 >= RADIUS * RADIUS) continue;
-        if (d2 > 1e-8) {
-          const d = Math.sqrt(d2);
-          px = cx + (dx / d) * RADIUS;
-          pz = cz + (dz / d) * RADIUS;
-        } else {
-          // inside the box: push out along the smallest penetration axis
-          const left = px - b.min.x;
-          const right = b.max.x - px;
-          const top = pz - b.min.z;
-          const bottom = b.max.z - pz;
-          const m = Math.min(left, right, top, bottom);
-          if (m === left) px = b.min.x - RADIUS;
-          else if (m === right) px = b.max.x + RADIUS;
-          else if (m === top) pz = b.min.z - RADIUS;
-          else pz = b.max.z + RADIUS;
+        const t = (b as TurnedBox).turned;
+        if (!t) {
+          [px, pz] = pushOut(px, pz, b.min.x, b.min.z, b.max.x, b.max.z);
+          continue;
         }
+        // (in its own frame, and back)
+        const s = Math.sin(t.heading);
+        const c = Math.cos(t.heading);
+        const dx = px - t.x;
+        const dz = pz - t.z;
+        const [lx, lz] = pushOut(dx * c - dz * s, dx * s + dz * c, t.x0, t.z0, t.x1, t.z1);
+        px = t.x + lx * c + lz * s;
+        pz = t.z - lx * s + lz * c;
       }
     }
     px = Math.max(this.bounds.minX, Math.min(this.bounds.maxX, px));
@@ -687,6 +733,7 @@ export class PlayerController {
     this.steering = forward !== 0 || turn !== 0;
     const x0 = this.pos.x;
     const z0 = this.pos.y;
+    ride.horn?.(on && k.has('Space'));
     ride.drive(dt, forward, turn, k.has('ShiftLeft') || k.has('ShiftRight') || this.runLatch);
     const moved = Math.hypot(this.pos.x - x0, this.pos.y - z0);
     this.moving = moved > 0.0015;
@@ -827,6 +874,8 @@ export class PlayerController {
       const s = Math.sin(this.facing);
       const c = Math.cos(this.facing);
       cam.position.set(this.pos.x + s * e.z + c * e.x, this.y + e.y, this.pos.y + c * e.z - s * e.x);
+      // (the eyes follow the rider's head, which can lean past the chair's footprint)
+      this.keepInside(this.from.set(this.pos.x, this.y + e.y, this.pos.y), cam.position);
       cam.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
       return;
     }
@@ -843,6 +892,7 @@ export class PlayerController {
       const rtX = Math.cos(this.yaw);
       const rtZ = -Math.sin(this.yaw);
       cam.position.set(this.pos.x + rtX * bobX, this.y + EYE + bobY - this.dip, this.pos.y + rtZ * bobX);
+      this.keepInside(this.from.set(this.pos.x, cam.position.y, this.pos.y), cam.position);
       // the head rolls a little with the side-to-side sway of a run
       cam.rotation.set(this.pitch, this.yaw, -bobX * 0.35, 'YXZ');
       return;
@@ -851,26 +901,35 @@ export class PlayerController {
       const pitch = Math.max(-0.9, Math.min(0.75, this.pitch));
       const fwd = new THREE.Vector3(-Math.sin(this.yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(this.yaw) * Math.cos(pitch));
       const right = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
-      const pivot = new THREE.Vector3(this.pos.x, this.y + (this.ride ? this.ride.pivot : 1.62), this.pos.y).addScaledVector(right, 0.5);
+      // The boom hangs off the right shoulder, half a metre out from the head. Against a wall on your
+      // right that is inside the wall (or past it: you saw the next room), so the shoulder comes in too.
+      const head = new THREE.Vector3(this.pos.x, this.y + (this.ride ? this.ride.pivot : 1.62), this.pos.y);
+      const pivot = head.clone().addScaledVector(right, this.clearRun(head, right, 0.5));
       // Pull the camera in if a wall, the floor, a stair podium or the ceiling is between the shoulder
       // and the desired position. The ceiling counts as a wall: the camera never rises through the roof
       // indoors. Outdoors (no ceiling) it stays under THIRD_MAX_HEIGHT, so it never becomes a bird's-eye view.
-      let dist = this.thirdDist;
-      for (let d = 0.3; d <= this.thirdDist; d += 0.1) {
-        const p = pivot.clone().addScaledVector(fwd, -d);
+      const back = fwd.clone().negate();
+      // (driving the ambulance: a longer boom, and outdoors it may sit higher)
+      const boom = this.ride?.boom ?? this.thirdDist;
+      let dist = this.clearRun(pivot, back, boom);
+      for (let d = 0.3; d <= dist; d += 0.1) {
+        const p = pivot.clone().addScaledVector(back, d);
         // (the floor and ceiling of the storey you are on: floors.ts answers per storey)
         const floor = this.groundAt(p.x, p.z, this.y);
-        const ceiling = Math.min(this.ceilingAt(p.x, p.z) - 0.18, floor + THIRD_MAX_HEIGHT);
-        if (this.insideCollider(p.x, p.z, 0.12, p.y) || p.y < floor + 0.25 || p.y > ceiling) {
-          dist = Math.max(0.35, d - 0.15);
+        const ceiling = Math.min(this.ceilingAt(p.x, p.z) - 0.18, floor + (this.ride?.boom ? THIRD_MAX_HEIGHT + 3 : THIRD_MAX_HEIGHT));
+        if (p.y < floor + 0.25 || p.y > ceiling) {
+          dist = Math.min(dist, Math.max(0.35, d - 0.15));
           break;
         }
       }
-      const desired = pivot.clone().addScaledVector(fwd, -dist);
+      const desired = pivot.clone().addScaledVector(back, dist);
       if (!this.camInit) {
         this.camPos.copy(desired);
         this.camInit = true;
       } else this.camPos.lerp(desired, Math.min(1, dt * 14));
+      // The easing is free to move out, never through: a wall that comes between the shoulder and the
+      // eased camera (you backed into it, or swung the view round a corner) takes it in at once.
+      this.keepInside(pivot, this.camPos);
       cam.position.copy(this.camPos);
       cam.rotation.set(pitch, this.yaw, 0, 'YXZ');
       return;
@@ -887,13 +946,62 @@ export class PlayerController {
     cam.rotation.set(-TOP_PITCH, 0, 0, 'YXZ');
   }
 
-  private insideCollider(x: number, z: number, pad: number, y?: number) {
+  /**
+   * How close the camera may come to a wall: the near plane's corners reach this far from the eye
+   * (≈ 9 cm on a 16:9 screen), and a few cm more. Any closer and the near plane cuts into the wall,
+   * and you see the room behind it.
+   */
+  private wallGap(): number {
+    const c = this.camera;
+    const t = Math.tan(THREE.MathUtils.degToRad(c.fov / 2)) / (c.zoom || 1);
+    return c.near * Math.hypot(1, t, t * c.aspect) + 0.04;
+  }
+
+  /**
+   * How far from `from` along the unit `dir` (up to `len`) the camera can go and keep wallGap() from
+   * every camera blocker (walls of rooms whole, doorways included, on any storey: the boxes are 3D).
+   * Standing in a doorway the head is inside its wall's box: that box can't say, so the wall's solid
+   * parts (`walls`, with the door gaps) decide there.
+   */
+  private clearRun(from: THREE.Vector3, dir: THREE.Vector3, len: number): number {
+    const r = this.wallGap();
+    this.ray.set(from, dir);
+    let run = len;
+    let inWall = false;
     for (const b of this.cameraBlockers) {
-      // (walls of another storey don't stop the boom)
-      if (y !== undefined && (y < b.min.y - pad || y > b.max.y + pad)) continue;
-      if (x > b.min.x - pad && x < b.max.x + pad && z > b.min.z - pad && z < b.max.z + pad) return true;
+      const d = this.hitAt(b, from, r, run);
+      if (d === -1) inWall = true;
+      else run = Math.min(run, d);
     }
-    return false;
+    if (inWall) for (const b of this.walls) {
+      const d = this.hitAt(b, from, r, run);
+      if (d >= 0) run = Math.min(run, d);
+    }
+    return Math.max(0, run);
+  }
+
+  /** Entry into the padded box. −1 asks for the real wall segments when the ray starts in the padding or wall. */
+  private hitAt(b: THREE.Box3, from: THREE.Vector3, r: number, len: number): number {
+    if (b.isEmpty()) return Infinity;
+    const g = this.grown.copy(b).expandByScalar(r);
+    if (g.containsPoint(from)) {
+      // The shoulder can land on the padding boundary. Stop an inward ray there,
+      // while allowing a ray pointing away to leave the padding.
+      if (!b.containsPoint(from) && this.ray.intersectBox(b, this.hit)) return 0;
+      return -1;
+    }
+    if (g.distanceToPoint(from) > len) return Infinity;
+    const p = this.ray.intersectBox(g, this.hit);
+    return p ? p.distanceTo(from) : Infinity;
+  }
+
+  /** pull `to` back toward `from` (which is clear: the head, the shoulder) until no wall is between them */
+  private keepInside(from: THREE.Vector3, to: THREE.Vector3) {
+    const len = to.distanceTo(from);
+    if (len < 1e-4) return;
+    const dir = this.dir.subVectors(to, from).divideScalar(len);
+    const run = this.clearRun(from, dir, len);
+    if (run < len) to.copy(from).addScaledVector(dir, run);
   }
 
   dispose() {

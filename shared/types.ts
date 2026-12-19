@@ -495,6 +495,8 @@ export interface InfectionControlDebrief {
 
 export type NpcRole =
   | 'patient'
+  /** a patient on a ward upstairs (Ward 2 East): off the record, never on the ED's board */
+  | 'inpatient'
   | 'family'
   | 'nurse'
   | 'tech'

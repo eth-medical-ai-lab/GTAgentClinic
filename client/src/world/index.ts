@@ -103,7 +103,9 @@ export interface WorldApi {
    * The patient/staff tablet is open for this NPC (null: closed): at a patient's bed the doctor turns
    * to them, a hand on the rail (world/care.ts)
    */
-  setCare?(npcId: string | null): void;
+  setCare?(npcId: string | null, tucked?: boolean): void;
+  /** the spare ambulance keys are hidden somewhere, and the ambulance can be driven (joyride.ts) */
+  setJoyride(on: boolean): void;
   /** close the object close-up / equipment description (Esc) */
   endInspect(): void;
   /** mouse look: sensitivity multiplier (1 = built-in speed) and inverted vertical axis (ui/lookSettings.ts) */

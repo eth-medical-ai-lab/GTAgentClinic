@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { EXAM_MANEUVERS } from '../../../shared/catalog';
 import { clockAt, dischargeStatus, DISPO_LABELS, type ConversationView, type EscalationMode, type NpcView, type PlayerView } from '../../../shared/types';
 import { formatBP, formatVitalsLine } from '../../../shared/units';
+import { wardPerson } from '../../../shared/floors';
 import { nextRadioClue, RADIO_PIN } from '../../../shared/nightRadio';
 import { client } from '../net';
 import { store, useStore } from '../store';
@@ -9,6 +10,7 @@ import { ChatInput, Transcript } from './Chat';
 import { browserDemo, touchTour } from '../demo/mode';
 import { demoQuestions } from '../demo/dialogue';
 import { useDockPull, useTuck } from './tuck';
+import { EARSHOT_M } from './speech';
 
 const QUICK: Record<string, string[]> = {
   patient: ["Hi, I'm the resident doctor. What brings you in today?", 'When did this start, and what were you doing?', 'Can you describe the pain? Does it go anywhere?', 'Any medical problems?', 'What medications do you take — including anything occasional?', 'Any allergies?', 'Do you smoke, drink or use drugs?'],
@@ -24,8 +26,12 @@ const SMALL_TALK = {
   staff: ['Hi — how is your shift going?', 'What do you do here?', 'How busy is it?', 'Where can I get a coffee?'],
 };
 
-/** beyond this distance (m) you can't talk to someone; examining needs you at the bedside */
-const EARSHOT_M = 4.2;
+/** Ward 2 East upstairs (off the record too): its inpatients and its nurses */
+const WARD_TALK = {
+  patient: ['Hello, sorry to disturb you. How are you feeling?', 'What brought you in?', 'When do you think you will go home?', 'Do you need anything?'],
+  nurse: ['Hi, how is the ward going?', 'Anyone you are worried about?', 'Who has the controlled-drug key?', 'Any beds free for an admission?'],
+};
+
 const EXAM_REACH_M = 2.8;
 
 /**
@@ -65,7 +71,7 @@ export function NpcPanel(props: { npcId: string; initialTab?: string }) {
   // the attending walking over after an escalation: talkable once she is at the bedside
   const coming = npc.role === 'attending' ? view.escalations?.findLast((e) => e.attendingId === npc.id && e.status === 'en_route') : undefined;
   const row = isPatient ? view.board.find((r) => r.id === npc.patientId) : undefined;
-  const roleColor = { patient: '#9cc3d5', family: '#b48ead', nurse: '#3a8fb7', tech: '#8f3b5a', attending: '#e6e6e6' }[npc.role as string] ?? '#888';
+  const roleColor = { patient: '#9cc3d5', inpatient: '#9cc3d5', family: '#b48ead', nurse: '#3a8fb7', tech: '#8f3b5a', attending: '#e6e6e6' }[npc.role as string] ?? '#888';
   const tooFarToTalk = dist !== undefined && dist > EARSHOT_M;
   const tooFarToExam = dist !== undefined && dist > EXAM_REACH_M;
   const first = npc.name.replace(/^Dr\. /, '').split(' ')[0];
@@ -170,7 +176,7 @@ function TalkTab({ npc, conv, far, wait }: { npc: NpcView; conv?: ConversationVi
   const solo = useStore(s => s.solo && s.view?.driver?.kind !== 'agent');
   const next = solo ? nextRadioClue(rotation) : undefined;
   const clue = next?.npc === npc.id ? next : undefined;
-  const quick = browserDemo ? demoQuestions(npc, conv?.lines) : npc.offRecord ? SMALL_TALK[npc.role === 'visitor' ? 'public' : 'staff'] : (QUICK[npc.role] ?? []);
+  const quick = browserDemo ? demoQuestions(npc, conv?.lines) : npc.offRecord ? (wardPerson(npc.id) ? WARD_TALK[npc.role === 'inpatient' ? 'patient' : 'nurse'] : SMALL_TALK[npc.role === 'visitor' ? 'public' : 'staff']) : (QUICK[npc.role] ?? []);
   const send = (text: string) => client.act({ type: 'talk', npcId: npc.id, text });
   const empty = !conv || conv.lines.length === 0;
   const off = far || !!wait;

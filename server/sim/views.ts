@@ -8,7 +8,7 @@ import { ORDERS } from '../../shared/catalog';
 import { erectStudy } from '../../shared/imaging';
 import type { Contact, ConversationView, MonitorView, NpcView, PatientBoardRow, PatientChart, PlayerView, ScanView } from '../../shared/types';
 import type { LlmStatus } from '../../shared/types';
-import { markSmallTalk } from '../npc/smalltalk';
+import { markSmallTalk, wardViews } from '../npc/smalltalk';
 import { aiDoctorNpc, driverView } from './aiDoctor';
 import { bedPositionFor } from './bedPosition';
 import { attendingLineContact, escalationViews } from './escalation';
@@ -237,6 +237,8 @@ export function buildView(s: GameSession, llm: LlmStatus): PlayerView {
   // agent-driven shifts: the AI resident walks the floor as an NPC (aiDoctor.ts); never in human sessions
   const aiDoctor = aiDoctorNpc(s);
   if (aiDoctor) npcs.push(aiDoctor);
+  // Ward 2 East upstairs: its nurses and inpatients, where they are based (npc/smalltalk.ts)
+  npcs.push(...wardViews(s));
   // everyone else who walks around can be stopped for a word, off the record (npc/smalltalk.ts)
   const offRecord = markSmallTalk(s, npcs);
   const conversations: ConversationView[] = [...s.conversations.values(), ...offRecord].map((cv) => ({

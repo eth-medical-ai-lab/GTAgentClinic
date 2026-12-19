@@ -34,6 +34,9 @@ import { DEMO_VOICES, recordedParts } from '../demo/dialogue';
 import { finishAll, noteLine, partBoundary, partEnded, partStarted, setParts, unvoice, type Caption } from './captions';
 import { mouthAt, visemeTimeline, type Mouth } from './visemes';
 
+/** Maximum distance in metres for a conversation at the tablet. */
+export const EARSHOT_M = 4.2;
+
 interface Part {
   text: string;
   clip?: string;

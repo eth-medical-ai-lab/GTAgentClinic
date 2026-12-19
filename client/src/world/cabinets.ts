@@ -51,6 +51,14 @@ import * as S from '../audio/synth';
 const DUR = { door: 0.85, drawer: 0.5, shutter: 1.1 } as const;
 /** the hand stays on the handle this long after it takes hold (s) */
 const HOLD = { door: 0.42, drawer: 0.36, shutter: 0.5 } as const;
+/** closing a door, the hand goes with it this long (s): to ~30° short of shut (DUR.door, eased), then lets it swing to */
+const CLOSE_HOLD = 0.55;
+/** closing, third person: the grip this far proud of the handle (m), the palm on the bar's front rather than round it */
+const CLOSE_PROUD = 0.02;
+/** closing a door, the hand goes with it at least this long after it starts out (s: to the door, ~0.3 s, and a short push) before letting it swing on out of reach */
+const CLOSE_PUSH = 0.45;
+/** …out of reach: this much further (m) than the arm stretches (the fingertips a few centimetres short of it a moment) */
+const STRETCH = 0.04;
 /** the wrist stops this far short of the handle (m): the fingers close round it (reach.ts) */
 const GRIP = 0.085;
 /** an open part closes itself when you have been this far from it (m) for this long (s) */
@@ -58,6 +66,8 @@ const AWAY_M = 3.2;
 const AWAY_S = 6;
 /** a body (yours, an NPC's) as a door's swing sees it: radius (m) */
 const BODY_R = 0.26;
+/** closing a door, you stand at least this far (m, from your middle) from all it sweeps back through: the body and the arms at its sides clear of the leaf */
+const CLOSE_CLEAR = 0.3;
 /** doors stop this short of walls and neighbours (rad) */
 const MARGIN = 0.05;
 /** pharmacy re-seals a crash cart this long after you've left it (s) */
@@ -66,6 +76,8 @@ const RESEAL_S = 75;
 const BUSY_MAX = 40;
 /** the handle within this far (m, on the floor plan) of where you stand: an arm's reach (reach.ts takes it from there) */
 const REACH = 0.56;
+/** a walk to a spot ends this far short of it at most (m; controls.ts drops a path's point within 0.12 m) */
+const ARRIVE = 0.12;
 /** a handle lower than this (m above your feet) you crouch for: standing, the hand doesn't get down there */
 const CROUCH_BELOW = 0.9;
 
@@ -266,6 +278,21 @@ export class Cabinets {
   /** tests: open things stay open however far away you are (the clearance audit opens every door at once) */
   private holdOpen = false;
   private handBones: { root: THREE.Object3D; side: 'R' | 'L'; bones: THREE.Object3D[] } | null = null;
+  private shoulderBone: { root: THREE.Object3D; side: 'R' | 'L'; bone: THREE.Object3D | null; len: number } | null = null;
+  /**
+   * tests ('closeAudit'): the hand against the door it closes, every frame it is out: frames through
+   * the leaf, frames behind it near shut, the deepest (m), a fingertip's deepest touch (m). And the
+   * leaf against your body, every frame it swings shut (measureSweep): frames, frames with it in
+   * you, the deepest (m), each skin point's side of the leaf
+   */
+  private closeRec: {
+    part: string | null; frames: number; inside: number; behind: number; worst: number; touch: number; where?: string;
+    sweep: number; body: number; bodyWorst: number; bodyWhere?: string; sweepPart?: string; side?: Int8Array;
+    /** noteTake: the door's angle (°) when the hand let it go out of reach; the reach to spare (m) and where you stood as it took hold */
+    letGo?: number;
+    spare?: number;
+    stand?: [number, number, string];
+  } | null = null;
   /** down to a low handle: the gesture it lasts for, how far down now (0..1), the view's dip (first person, m) */
   private crouch: { g: Gesture; hold: number; w: number; dip: number; mine: boolean } | null = null;
 
@@ -689,19 +716,30 @@ export class Cabinets {
     return p.tag.max;
   }
 
-  /** Only the arc the door is about to sweep can be blocked. People can stand behind an open door. */
-  private bodyLimit(p: Part, from: number, upTo: number): number {
+  /**
+   * Only the arc the door is about to sweep can be blocked (opening, `to` > `from`; closing, below
+   * it). People can stand behind an open door, and a closing one stops at whoever steps into its way
+   * (E steps you clear of it first: shutSpot) rather than swinging through them.
+   */
+  private bodyLimit(p: Part, from: number, to: number): number {
     const u = p.unit;
     const bodies = this.bodiesNear(u);
-    if (!bodies.length) return upTo;
+    if (!bodies.length) return to;
     const line = { hx: 0, hz: 0, dx: 0, dz: 0, w: 0 };
     const step = 0.03;
-    for (let prev = from; prev < upTo; prev += step) {
-      const a = Math.min(prev + step, upTo);
+    const dir = to > from ? 1 : -1;
+    const gap = (b: { x: number; z: number }) => segDist(b.x, b.z, line.hx, line.hz, line.hx + line.dx * line.w, line.hz + line.dz * line.w);
+    // closing: only those it comes toward (not one at its outer face, which it leaves)
+    const was = dir < 0 ? bodies.map((b) => (this.doorLine(p, from, line), gap(b))) : [];
+    for (let prev = from; dir * (to - prev) > 1e-9; prev += dir * step) {
+      const a = dir > 0 ? Math.min(prev + step, to) : Math.max(prev - step, to);
       this.doorLine(p, a, line);
-      for (const b of bodies) if (segDist(b.x, b.z, line.hx, line.hz, line.hx + line.dx * line.w, line.hz + line.dz * line.w) < BODY_R) return prev;
+      for (let i = 0; i < bodies.length; i++) {
+        const d = gap(bodies[i]);
+        if (d < BODY_R && (dir > 0 || d < was[i])) return prev;
+      }
     }
-    return upTo;
+    return to;
   }
 
   private bodiesNear(u: Unit): { x: number; z: number }[] {
@@ -746,7 +784,7 @@ export class Cabinets {
       return true;
     }
     if (p.goal === 1) {
-      this.act(p, () => this.reach(p, () => this.move(p, 0)), false);
+      this.act(p, () => this.reach(p, () => this.move(p, 0), true, p.tag.kind === 'door'), false);
       return true;
     }
     if (u.seal?.intact) {
@@ -797,6 +835,7 @@ export class Cabinets {
    * and, opening it, out of where it will swing or slide. Null: where you are will do.
    */
   private standSpot(p: Part, opening: boolean): { x: number; z: number } | null {
+    if (!opening && p.tag.kind === 'door' && p.shown > 0.01) return this.shutSpot(p);
     const c = this.d.controller;
     const u = p.unit;
     const me = { x: c.pos.x, z: c.pos.y };
@@ -820,6 +859,101 @@ export class Cabinets {
     return best;
   }
 
+  /**
+   * Where to stand to close a door, as a person does: clear of everything its leaf sweeps on its way
+   * shut (CLOSE_CLEAR from your middle: a step back out of a cupboard's doorway, or to its side), with
+   * what the hand takes (closeGrip: its handle from in front of its outer face, else its free edge)
+   * within an arm's reach, and not across the open leaf from you (you'd walk through it). Null: where
+   * you are will do, or nowhere will (the leaf then stops at you: bodyLimit).
+   */
+  private shutSpot(p: Part): { x: number; z: number } | null {
+    const c = this.d.controller;
+    const me = { x: c.pos.x, z: c.pos.y };
+    const a = p.shown * p.max;
+    p.g.updateMatrixWorld(true);
+    // (the hand on it from where you stand, without a stretch; or, where nowhere clear of it is that
+    // near, as near as an arm's reach on the floor: the hand gives it a push and lets it go at once)
+    const near = Math.min(REACH, this.reachAt(this.tmp.set(0, p.tag.handle[1], 0).applyMatrix4(p.g.matrixWorld).y));
+    const L = this.doorLine(p, a, { hx: 0, hz: 0, dx: 0, dz: 0, w: 0 });
+    const ex = L.hx + L.dx * L.w;
+    const ez = L.hz + L.dz * L.w;
+    // (starting closer to the leaf than a body's width, never closer still on the way)
+    const keep = Math.min(BODY_R - 0.06, segDist(me.x, me.z, L.hx, L.hz, ex, ez));
+    const handle = this.handleWorld(p, new THREE.Vector3());
+    for (const reach of [near, REACH]) {
+      const ok = (x: number, z: number) => this.swingGap(p, x, z, a) >= CLOSE_CLEAR && this.gripFrom(p, x, z) <= reach;
+      if (ok(me.x, me.z)) return null;
+      let best: { x: number; z: number } | null = null;
+      let bd = Infinity;
+      // round its free edge and its handle, from a short step to an arm's length away
+      for (const g of [{ x: ex, z: ez }, { x: handle.x, z: handle.z }])
+        for (const d of [0.3, 0.34, 0.38, 0.42, 0.46, 0.5, 0.55])
+          for (let k = 0; k < 36; k++) {
+            const x = g.x + d * Math.cos((k * Math.PI) / 18);
+            const z = g.z + d * Math.sin((k * Math.PI) / 18);
+            const dd = Math.hypot(x - me.x, z - me.z);
+            // (a walk stops up to ARRIVE short of where it goes (controls.ts): from there too)
+            const short = Math.min(1, ARRIVE / Math.max(dd, 1e-6));
+            if (dd >= bd || !ok(x, z) || !ok(x - (x - me.x) * short, z - (z - me.z) * short) || !this.d.free(x, z)) continue;
+            let across = false;
+            for (let i = 1; i <= 10 && !across; i++) across = segDist(me.x + ((x - me.x) * i) / 10, me.z + ((z - me.z) * i) / 10, L.hx, L.hz, ex, ez) < keep - 0.01;
+            if (across) continue;
+            bd = dd;
+            best = { x, z };
+          }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  /** how near (m) the leaf comes to (x, z) on its way from `upTo` (rad) to shut */
+  private swingGap(p: Part, x: number, z: number, upTo: number): number {
+    const line = { hx: 0, hz: 0, dx: 0, dz: 0, w: 0 };
+    const n = Math.max(1, Math.ceil(upTo / 0.05));
+    let gap = Infinity;
+    for (let i = 0; i <= n; i++) {
+      this.doorLine(p, (upTo * i) / n, line);
+      gap = Math.min(gap, segDist(x, z, line.hx, line.hz, line.hx + line.dx * line.w, line.hz + line.dz * line.w));
+    }
+    return gap;
+  }
+
+  /**
+   * From a body at (x, z), how far (m, on the floor plan) to where its hand takes the door to close
+   * it (closeGrip): its free edge from well behind its outer face; from well in front of it, its
+   * handle or (third person, the wrist kept in front of the face) the edge, whichever is further.
+   * Infinity standing near the line of its face (beyond its edge): the hand would go round the edge
+   * onto the face with the arm behind it, through the leaf.
+   */
+  private gripFrom(p: Part, x: number, z: number): number {
+    const [w, , T] = p.tag.size;
+    p.g.updateMatrixWorld(true);
+    const out = new THREE.Matrix4().copy(p.g.matrixWorld).invert();
+    const face = this.tmp2.set(x, p.g.getWorldPosition(this.tmp).y, z).applyMatrix4(out).z;
+    if (face > -0.2 && face < T + 0.25) return Infinity;
+    const edge = this.tmp2.set((p.tag.hinge === 'L' ? 1 : -1) * (w + 0.02), p.tag.handle[1], face > 0 ? T + 0.03 : T * 0.5).applyMatrix4(p.g.matrixWorld);
+    const d = Math.hypot(edge.x - x, edge.z - z);
+    if (face < 0) return d;
+    const h = this.handleWorld(p, this.tmp2);
+    return Math.max(d, Math.hypot(h.x - x, h.z - z));
+  }
+
+  /**
+   * How far (m, on the floor plan) from where you stand the hand takes hold of something at height
+   * `y` (world): the arm and the fingers round it, a little short of full stretch, down (or up) to
+   * that height from the shoulder; for a low one, from a crouch (reach).
+   */
+  private reachAt(y: number): number {
+    const c = this.d.controller;
+    const a = this.arm('R');
+    const shoulder = a ? a.upper.getWorldPosition(this.tmp2).y - c.y : 1.42;
+    const len = (a?.len ?? 0.51) + GRIP - 0.04;
+    const low = y - c.y;
+    const dip = low < CROUCH_BELOW ? Math.min(0.6, (CROUCH_BELOW + 0.1 - low) * 0.95) : 0;
+    const dy = shoulder - dip - low;
+    return Math.sqrt(Math.max(0.09, len * len - dy * dy));
+  }
+
   /** would the part, opening, pass where a body at (x, z) stands */
   private inSwing(p: Part, x: number, z: number): boolean {
     const u = p.unit;
@@ -841,11 +975,16 @@ export class Cabinets {
     return false;
   }
 
-  /** the hand to the part's handle; `onPress` when it is there; the hand stays on it a moment as it moves */
-  private reach(p: Part, onPress: () => void, follow = true) {
-    const at = this.handleWorld(p, new THREE.Vector3());
+  /**
+   * the hand to the part's handle; `onPress` when it is there; the hand stays on it a moment as it moves.
+   * Closing a door (`shutting`) it goes with the door until it is nearly shut (closeGrip: on its outer
+   * face, or round its free edge), then lets go: the door's last few degrees carry it away from the hand.
+   * From clear of a wide door's swing it lets go sooner, once the door swings on out of reach (animate).
+   */
+  private reach(p: Part, onPress: () => void, follow = true, shutting = false) {
+    const at = shutting ? this.closeGrip(p, new THREE.Vector3()) : this.handleWorld(p, new THREE.Vector3());
     const kind = p.tag.kind;
-    const hold = follow ? HOLD[kind] : 0.22;
+    const hold = shutting ? CLOSE_HOLD : follow ? HOLD[kind] : 0.22;
     const g = this.d.gestures.start(at, () => {
       onPress();
       this.lastGrab = { part: p.it.key, handle: at.toArray().map(r3), fp: null, tp: null, frames: 0 };
@@ -1185,11 +1324,12 @@ export class Cabinets {
       p.t += (p.goal ? 1 : -1) * (dt / DUR[k]);
       p.t = Math.max(0, Math.min(1, p.t));
       let shown = smooth(p.t);
-      if (k === 'door' && p.t > before) {
+      if (k === 'door' && p.t !== before) {
         const target = p.max * shown;
         const allowed = this.bodyLimit(p, p.max * smooth(before), target);
-        if (allowed < target) {
-          p.t = Math.max(before, inverseSmooth(allowed / p.max));
+        if (allowed !== target) {
+          const t = inverseSmooth(allowed / p.max);
+          p.t = p.t > before ? Math.max(before, t) : Math.min(before, t);
           shown = smooth(p.t);
         }
       }
@@ -1203,8 +1343,16 @@ export class Cabinets {
       for (const o of p.inner) o.visible = vis;
       for (const s of p.stowed) s.inst.root.visible = vis || p.tag.kind === 'drawer';
       if (p.t !== before || p.rattle > 0 || (p.hand && !p.hand.done)) moving = true;
-      if (p.hand && !p.hand.done) p.hand.retarget(this.handleWorld(p, this.tmp));
-      else p.hand = null;
+      if (p.hand && !p.hand.done) {
+        const shutting = k === 'door' && p.goal === 0 && p.shown > 0.002;
+        const at = shutting ? this.closeGrip(p, this.tmp) : this.handleWorld(p, this.tmp);
+        // closing it from clear of its swing, the door swings on out of your reach: let it go on by itself
+        const spare = shutting && p.hand.pressed ? this.spareReach(p.hand.arm, at) : Infinity;
+        const letGo = spare < -STRETCH && p.hand.t > CLOSE_PUSH;
+        if (this.closeRec && spare < Infinity) this.noteTake(p, p.hand.arm, spare, letGo);
+        if (letGo) p.hand.release();
+        else p.hand.retarget(at);
+      } else p.hand = null;
       if (p.t !== before || p.rattle > 0) this.deepen(p);
     }
     const anyOpen = u.parts.some((p) => p.shown > 0.0005 || p.goal === 1);
@@ -1249,6 +1397,102 @@ export class Cabinets {
     return out.applyMatrix4(p.g.matrixWorld);
   }
 
+  /**
+   * Where the hand takes a door it closes (world). In front of its outer face: the handle. Swung out
+   * past you (you stand in the opening, its outer face turned away): the fingers round its free edge,
+   * at the handle's height, so the arm never reaches through the leaf to a handle on its far side. In
+   * between it slides from the edge onto the face, then along to the handle, as the door comes round.
+   * Third person it slides along the face only as far as keeps the wrist in front of it (reach.ts puts
+   * the wrist GRIP short of the target on the line from the shoulder: standing almost in line with the
+   * leaf, that line runs behind it), and the hand stays a little proud of the handle.
+   */
+  private closeGrip(p: Part, out: THREE.Vector3): THREE.Vector3 {
+    const [w, , T] = p.tag.size;
+    const h = p.tag.handle;
+    const s = p.tag.hinge === 'L' ? 1 : -1;
+    const c = this.d.controller;
+    p.g.updateMatrixWorld(true);
+    // the middle of the shoulders, in the door's frame (+z out of its outer face). (The reaching arm's
+    // own shoulder moved the hand onto the face too soon in the storyboard's audit: the third-person
+    // elbow brings the wrist round from the side.)
+    const inv = new THREE.Matrix4().copy(p.g.matrixWorld).invert();
+    const chest = this.tmp2.set(c.pos.x, c.y + 1.4, c.pos.y).applyMatrix4(inv).z;
+    const k = smooth((chest - T) / 0.2);
+    // first out round the edge onto the face, then in along it to the handle
+    const a = Math.min(1, k * 2);
+    let b = Math.max(0, k * 2 - 1);
+    const edgeX = s * (w + 0.02);
+    let proud = 0;
+    const arm = this.d.mode() !== 'first' && this.d.gestures.active ? (this.d.gestures.debug() as { arm?: 'R' | 'L' }).arm : undefined;
+    if (this.d.mode() !== 'first') {
+      proud = CLOSE_PROUD * a;
+      // the furthest along the face whose wrist is still 2 cm in front of it (or off past the edge)
+      const bone = arm ? this.upperArm(arm) : null;
+      const sh = bone ? bone.getWorldPosition(this.tmp2).applyMatrix4(inv) : null;
+      let ok = 0;
+      if (sh) {
+        const tgt = new THREE.Vector3();
+        for (let f = b; f > 0.001; f -= 0.1) {
+          tgt.set(edgeX + (h[0] - edgeX) * f, h[1], T * 0.5 + (h[2] + proud - T * 0.5) * a);
+          const wrist = tgt.clone().addScaledVector(sh.clone().sub(tgt).normalize(), GRIP);
+          if (wrist.z > T + 0.02 || s * wrist.x > w) {
+            ok = f;
+            break;
+          }
+        }
+      }
+      b = Math.min(b, ok);
+    }
+    out.set(edgeX + (h[0] - edgeX) * b, h[1], T * 0.5 + (h[2] + proud - T * 0.5) * a);
+    return out.applyMatrix4(p.g.matrixWorld);
+  }
+
+  /** the avatar's upper arm on a side (its world position is the shoulder reach.ts reaches from) */
+  private upperArm(side: 'R' | 'L'): THREE.Object3D | null {
+    return this.arm(side)?.upper ?? null;
+  }
+
+  /** the avatar's arm on a side: its bones, and its length (shoulder to wrist; reach.ts stretches it no further) */
+  private arm(side: 'R' | 'L'): { upper: THREE.Object3D; len: number } | null {
+    const root = this.d.avatarRoot();
+    if (!root) return null;
+    if (this.shoulderBone?.root !== root || this.shoulderBone.side !== side) {
+      const find = (re: RegExp) => {
+        let bone: THREE.Object3D | null = null;
+        root.traverse((o) => {
+          if (!bone && re.test(o.name)) bone = o;
+        });
+        return bone as THREE.Object3D | null;
+      };
+      const upper = find(new RegExp(`_${side}_UpperArm$`));
+      const fore = find(new RegExp(`_${side}_Forearm$`));
+      const hand = find(new RegExp(`_${side}_Hand$`));
+      // (bone lengths don't change: measured once)
+      const len = upper && fore && hand ? upper.getWorldPosition(new THREE.Vector3()).distanceTo(fore.getWorldPosition(this.tmp2)) + fore.getWorldPosition(new THREE.Vector3()).distanceTo(hand.getWorldPosition(this.tmp2)) - 0.02 : 0;
+      this.shoulderBone = { root, side, bone: upper, len };
+    }
+    const b = this.shoulderBone;
+    return b.bone && b.len > 0 ? { upper: b.bone, len: b.len } : null;
+  }
+
+  /** tests ('closeAudit'): the hand on a door it closes: where you stood as it took hold (along the door from its hinge, out of its outer face), the reach it had to spare then (m), the door's angle when it let go out of reach (°) */
+  private noteTake(p: Part, arm: 'R' | 'L', spare: number, letGo: boolean) {
+    const r = this.closeRec!;
+    if (r.spare === undefined) {
+      const c = this.d.controller;
+      const q = this.tmp2.set(c.pos.x, p.g.getWorldPosition(this.tmp2).y, c.pos.y).applyMatrix4(new THREE.Matrix4().copy(p.g.matrixWorld).invert());
+      r.spare = r3(spare);
+      r.stand = [r3(q.x * (p.tag.hinge === 'L' ? 1 : -1)), r3(q.z), arm];
+    }
+    if (letGo) r.letGo ??= Math.round(p.shown * p.max * 57.3);
+  }
+
+  /** how much further (m) the hand on `side` could reach than `at` (world): the arm and the fingers round it from the shoulder; below 0, out of reach */
+  private spareReach(side: 'R' | 'L', at: THREE.Vector3): number {
+    const a = this.arm(side);
+    return a ? a.len + GRIP + 0.02 - a.upper.getWorldPosition(this.tmp2).distanceTo(at) : Infinity;
+  }
+
   /** the nurses' arms on the lock, after their animation (World.frame: after stepNpcs, gestures.afterPose) */
   afterPose() {
     const e = this.errand;
@@ -1263,6 +1507,140 @@ export class Cabinets {
       }
     }
     this.measureGrab();
+    this.measureClose();
+    this.measureSweep();
+  }
+
+  /**
+   * tests: the leaf of a door closing beside you against your body, every frame until it is shut.
+   * Each point of your skin (every other vertex; in first person the unseen body's, and the eyes)
+   * keeps the side of the leaf it was first seen on, within the leaf's reach (the disc its free
+   * edge sweeps, over its height). One now inside the leaf, or on its other side, has had the leaf
+   * go through it: how far past the leaf's near face it is, is how deep the leaf went in. The hand
+   * on the door is measureClose's (it rides on the outer face).
+   */
+  private measureSweep() {
+    const r = this.closeRec;
+    if (!r) return;
+    const c = this.d.controller;
+    let p: Part | undefined;
+    for (const u of this.units) {
+      if (!u.busy || u.level !== this.d.level() || Math.hypot(c.pos.x - u.center.x, c.pos.y - u.center.z) > 2.5) continue;
+      p ??= u.parts.find((q) => q.tag.kind === 'door' && q.goal === 0 && q.shown > 0.002);
+    }
+    const root = this.d.avatarRoot();
+    if (!p || !root) return;
+    const dbg = this.d.gestures.debug() as { active: boolean; arm?: 'R' | 'L' };
+    const pts = bodyPoints(root, this.d.mode() !== 'first' && dbg.active ? (dbg.arm ?? null) : null);
+    if (this.d.mode() === 'first') pts.push({ at: this.d.camera.position.clone(), what: 'the eyes' });
+    if (r.sweepPart !== p.it.key || r.side?.length !== pts.length) {
+      r.sweepPart = p.it.key;
+      r.side = new Int8Array(pts.length);
+    }
+    p.g.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(p.g.matrixWorld).invert();
+    const [w, h, T] = p.tag.size;
+    const s = p.tag.hinge === 'L' ? 1 : -1;
+    const y0 = p.tag.y0 ?? 0;
+    const edge = Math.hypot(w, T);
+    let worst = 0;
+    let at = -1;
+    for (let i = 0; i < pts.length; i++) {
+      const q = pts[i].at.applyMatrix4(inv);
+      const x = s * q.x;
+      if (q.y < y0 - 0.01 || q.y > y0 + h + 0.01 || x < -0.02 || Math.hypot(x, q.z) > edge) continue;
+      // (+z out of its outer face; the leaf is 0..T)
+      const k = q.z < 0 ? -1 : q.z > T ? 1 : 0;
+      const was = r.side[i];
+      if (k && !was) {
+        r.side[i] = k;
+        continue;
+      }
+      // (still on its side; else in the leaf, or past it)
+      if (k && k === was) continue;
+      const depth = was === -1 ? q.z : was === 1 ? T - q.z : Math.min(q.z, T - q.z);
+      if (depth > worst) {
+        worst = depth;
+        at = i;
+      }
+    }
+    r.sweep++;
+    if (worst > 0.01) r.body++;
+    if (worst > r.bodyWorst) {
+      r.bodyWorst = worst;
+      r.bodyWhere = `${pts[at].what}, the door ${Math.round(p.shown * p.max * 57.3)}° open, you at ${r3(c.pos.x)}, ${r3(c.pos.y)}`;
+    }
+  }
+
+  /**
+   * tests: while the hand is out on a door that is closing, every point of it (first person: the drawn
+   * hand and cuff; third: the wrist and finger joints) over the door's panel, in the door's own frame:
+   * its depth in front of the outer face (negative: inside the leaf or behind it)
+   */
+  private measureClose() {
+    const r = this.closeRec;
+    if (!r) return;
+    const dbg = this.d.gestures.debug() as { active: boolean; weight?: number; arm?: 'R' | 'L' };
+    if (!dbg.active || (dbg.weight ?? 0) < 0.02) return;
+    let p: Part | undefined;
+    for (const u of this.units) if (u.busy) p ??= u.parts.find((q) => q.tag.kind === 'door' && q.goal === 0 && q.hand && !q.hand.done);
+    // (the hand on its way back after letting go: the last door it closed)
+    p ??= r.part ? this.byKey.get(r.part) : undefined;
+    if (!p || p.goal !== 0) return;
+    const arm = dbg.arm ?? 'R';
+    const pts: THREE.Vector3[] = [];
+    if (this.d.mode() === 'first') {
+      const hand = this.d.scene.getObjectByName(`fp-hand-${arm}`);
+      if (!hand?.visible) return;
+      hand.updateMatrixWorld(true);
+      hand.traverse((o) => {
+        const m = o as THREE.Mesh;
+        const pos = m.isMesh ? (m.geometry.getAttribute('position') as THREE.BufferAttribute | undefined) : undefined;
+        if (pos) for (let i = 0; i < pos.count; i++) pts.push(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld));
+      });
+    } else {
+      const root = this.d.avatarRoot();
+      if (!root) return;
+      root.traverse((o) => {
+        if (new RegExp(`_${arm}_(Hand|Finger\\d+\\w*)$`).test(o.name)) pts.push(o.getWorldPosition(new THREE.Vector3()));
+      });
+    }
+    p.g.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(p.g.matrixWorld).invert();
+    const [w, h, T] = p.tag.size;
+    const s = p.tag.hinge === 'L' ? 1 : -1;
+    const y0 = p.tag.y0 ?? 0;
+    // Over the panel (not past its edges, no further behind it than a hand could be): how deep in the
+    // leaf, in front of it away from the free edge, how far behind it. A fingertip a centimetre into
+    // it at the handle or round the edge is the grip (the opening grab allows 3 cm); the bug this
+    // catches is the hand on the far side of the door with the fingers through it to the handle.
+    let slab = 0;
+    let front = false;
+    let back = 0;
+    let at: THREE.Vector3 | null = null;
+    for (const q of pts) {
+      q.applyMatrix4(inv);
+      if (s * q.x < 0.01 || s * q.x > w - 0.01 || q.y < y0 + 0.01 || q.y > y0 + h - 0.01 || q.z < -0.3) continue;
+      // (fingers round the free edge onto the face are a grip, not a hand through the door)
+      if (q.z > T + 0.003) front ||= s * q.x < w - 0.06;
+      else if (q.z < -0.003) back = Math.max(back, -q.z);
+      else if (Math.min(q.z, T - q.z) > slab) {
+        slab = Math.min(q.z, T - q.z);
+        at = q.clone();
+      }
+    }
+    r.part = p.it.key;
+    r.frames++;
+    // through: deeper in the leaf than a fingertip, or in front of it and well behind it at once;
+    // behind: within ~15° of shut, more than a centimetre behind it is inside the cupboard
+    const through = slab > 0.012 || (front && back > 0.02);
+    const shut = p.shown * p.max < 0.25;
+    if (through) r.inside++;
+    if (shut && back > 0.01) r.behind++;
+    r.touch = Math.max(r.touch, slab);
+    const depth = Math.max(through ? Math.max(slab, front ? back : 0) : 0, shut && back > 0.01 ? back : 0);
+    if (depth > r.worst) r.where = `${Math.round(p.shown * p.max * 57.3)}° open, hand ${p.hand && !p.hand.done && (dbg.weight ?? 0) >= 0.99 ? 'on it' : `coming back (weight ${r3(dbg.weight ?? 0)})`}, ${front && back > 0.02 ? `${r3(back)} m behind it with fingers in front` : at ? `in the leaf at ${at.toArray().map(r3).join(', ')} (door frame)` : 'behind it'}`;
+    r.worst = Math.max(r.worst, depth);
   }
 
   private twist(root: THREE.Object3D, arm: 'R' | 'L', k: number) {
@@ -1411,13 +1789,21 @@ export class Cabinets {
   /**
    * tests: 'audit' (each open door's panel against walls, neighbours and you), 'snap' ({ key, open }:
    * put a part open/closed at once), 'reseal' (unit id), 'grab' (clear the grab record), 'hold' (true:
-   * nothing closes itself), 'blockers' (part key: what its swing would meet)
+   * nothing closes itself), 'blockers' (part key: what its swing would meet), 'closeAudit' (null: start
+   * recording the hand against the doors it closes; no argument: the record)
    */
   debugOp(op: string, arg?: unknown): unknown {
     if (op === 'audit') return this.audit();
     if (op === 'grab') {
       this.lastGrab = null;
       return true;
+    }
+    if (op === 'closeAudit') {
+      // null starts a fresh record; no argument reads it
+      if (arg === null) this.closeRec = { part: null, frames: 0, inside: 0, behind: 0, worst: 0, touch: 0, sweep: 0, body: 0, bodyWorst: 0 };
+      if (arg === null || !this.closeRec) return arg === null ? true : null;
+      const { side: _side, sweepPart: _sp, ...rec } = this.closeRec;
+      return { ...rec, worst: r3(rec.worst), touch: r3(rec.touch), bodyWorst: r3(rec.bodyWorst) };
     }
     if (op === 'hold') {
       this.holdOpen = !!arg;
@@ -1518,6 +1904,52 @@ function segDist(px: number, pz: number, ax: number, az: number, bx: number, bz:
   const l2 = vx * vx + vz * vz;
   const t = l2 > 1e-9 ? Math.max(0, Math.min(1, ((px - ax) * vx + (pz - az) * vz) / l2)) : 0;
   return Math.hypot(px - (ax + vx * t), pz - (az + vz * t));
+}
+
+/**
+ * tests: the avatar's skin (world), every other vertex its meshes draw, each named by its heaviest
+ * bone; without `hand`'s hand and fingers (the one on a door). Always in the same order.
+ */
+function bodyPoints(root: THREE.Object3D, hand: 'R' | 'L' | null): { at: THREE.Vector3; what: string }[] {
+  root.updateMatrixWorld(true);
+  const out: { at: THREE.Vector3; what: string }[] = [];
+  const skip = hand ? new RegExp(`_${hand}_(Hand|Finger)`) : null;
+  root.traverse((o) => {
+    const m = o as THREE.SkinnedMesh;
+    if (!m.isSkinnedMesh) return;
+    // (hidden on purpose: not drawn even in third person; the root itself is hidden in first person)
+    for (let a: THREE.Object3D | null = m; a && a !== root; a = a.parent) if (!a.visible) return;
+    let cache = m.userData.__cabSkin as { drawn: Uint8Array; bone: Int16Array } | undefined;
+    if (!cache) {
+      const g = m.geometry;
+      const n = g.getAttribute('position').count;
+      const drawn = new Uint8Array(n);
+      if (g.index) for (let k = 0; k < g.index.count; k++) drawn[g.index.getX(k)] = 1;
+      else drawn.fill(1);
+      const si = g.getAttribute('skinIndex');
+      const sw = g.getAttribute('skinWeight');
+      const bone = new Int16Array(n);
+      for (let i = 0; i < n; i++) {
+        let best = -1;
+        for (let j = 0; j < 4; j++) {
+          const wt = sw.getComponent(i, j);
+          if (wt > best) {
+            best = wt;
+            bone[i] = si.getComponent(i, j);
+          }
+        }
+      }
+      cache = { drawn, bone };
+      m.userData.__cabSkin = cache;
+    }
+    const names = m.skeleton.bones.map((b) => b.name.replace(/^.*?_(?=[LR]_|Spine|Pelvis|Neck|Head)/, ''));
+    const raw = m.skeleton.bones.map((b) => b.name);
+    for (let i = 0; i < cache.drawn.length; i += 2) {
+      if (!cache.drawn[i] || (skip && skip.test(raw[cache.bone[i]] ?? ''))) continue;
+      out.push({ at: m.getVertexPosition(i, new THREE.Vector3()).applyMatrix4(m.matrixWorld), what: names[cache.bone[i]] ?? 'skin' });
+    }
+  });
+  return out;
 }
 
 function segDist3(p: THREE.Vector3, a: THREE.Vector3, b: THREE.Vector3): number {
